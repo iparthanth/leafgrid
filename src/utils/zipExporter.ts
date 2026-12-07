@@ -27,11 +27,11 @@ export async function exportDatasetZip(
   for (const sample of samples) {
     const folderPath = buildDatasetFolderPath(sample);
     const bytes = dataUrlToUint8Array(sample.dataUrl);
-    rootFolder.file(folderPath, bytes);
+    rootFolder.file(folderPath, bytes, { compression: 'STORE' });
   }
 
   const csvManifest = buildDatasetCsvManifest(samples);
-  rootFolder.file('manifest.csv', csvManifest);
+  rootFolder.file('manifest.csv', csvManifest, { compression: 'DEFLATE' });
 
   const summary = computeLiveClassCounts(samples, scope);
   rootFolder.file(
@@ -47,10 +47,11 @@ export async function exportDatasetZip(
       },
       null,
       2
-    )
+    ),
+    { compression: 'DEFLATE' }
   );
 
-  const blob = await zip.generateAsync({ type: 'blob' });
+  const blob = await zip.generateAsync({ type: 'blob', streamFiles: true });
   const dateSlug = new Date().toISOString().slice(0, 10);
   return {
     blob,

@@ -6,7 +6,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getCropsForScope, getCropById, getDiseaseById } from './src/data/taxonomy';
-import { parseUpstreamApiError, validateTaxonomyIds } from './src/utils/datasetLogic';
+import {
+  evaluateClassificationGate,
+  parseUpstreamApiError,
+  QualityIssueCode,
+  validateTaxonomyIds,
+} from './src/utils/datasetLogic';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -109,9 +114,24 @@ const pass1SpeciesSchema = {
       type: Type.BOOLEAN,
       description: 'True only if the image clearly shows a real plant leaf or plant foliage.',
     },
+    canIdentify: {
+      type: Type.BOOLEAN,
+      description:
+        'False if blur, harsh sunlight glare, heavy shadow, obstruction, low detail, or off-frame leaf prevents confident crop species identification.',
+    },
+    qualityIssueCode: {
+      type: Type.STRING,
+      description:
+        'One of: none, motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, not_a_leaf, crop_mismatch, ambiguous_symptoms.',
+    },
     rejectionReason: {
       type: Type.STRING,
-      description: 'If isPlantLeaf is false, explain why (e.g., blurry, non-plant object, microscopy spore).',
+      description:
+        'If isPlantLeaf or canIdentify is false, describe the exact problem seen in the image (e.g., severe motion blur, blown-out direct sunlight glare washing out veins, hand covering leaf).',
+    },
+    retakeTip: {
+      type: Type.STRING,
+      description: 'Concrete field instruction telling the user how to retake this specific photo.',
     },
     primaryCropId: {
       type: Type.STRING,
@@ -123,7 +143,7 @@ const pass1SpeciesSchema = {
     },
     speciesConfidence: {
       type: Type.NUMBER,
-      description: 'Confidence 0-100 in primaryCropId identification.',
+      description: 'Confidence 0-100 in primaryCropId identification. Keep below 70 if key species traits are unclear or invisible.',
     },
     morphologicalFeatures: {
       type: Type.STRING,
@@ -136,7 +156,10 @@ const pass1SpeciesSchema = {
   },
   required: [
     'isPlantLeaf',
+    'canIdentify',
+    'qualityIssueCode',
     'rejectionReason',
+    'retakeTip',
     'primaryCropId',
     'secondaryCropId',
     'speciesConfidence',
@@ -152,16 +175,27 @@ function buildPass1SpeciesPrompt(scope: string): string {
       `- ${c.id} (${c.label} | ${c.scientificName} | Group: ${c.lookAlikeGroup} | Anatomy: ${c.leafMorphology} | Separation: ${c.distinguishingTraits})`
   );
 
-  return `You are a specialist agricultural botanist performing STAGE 1 (Species & Anatomy Identification) ONLY.
-Do NOT diagnose diseases yet. Your sole job is to:
-1. Verify whether this image actually contains real plant leaf/foliage (set isPlantLeaf=false for screenshots, microscopy spores, soil-only, hands-only, or non-plant objects so we NEVER hallucinate).
-2. Identify the exact crop species from the allowed list by inspecting leaf venation, lobing depth, margin serration, trichomes/pubescence, surface gloss/wax, and collar/petiole attachment.
-3. Explicitly check look-alike botanical groups:
-   - Cucurbits: bitter_gourd (deeply 5-7 dissected narrow lobes) vs sponge_gourd (deep sharp pointed 5-7 lobes, dark green) vs ridge_gourd (shallow-angular 5-7 lobes, sandpapery) vs bottle_gourd (soft velvety rounded heart shape) vs snake_gourd (deep basal cordate sinus, 5-lobed) vs pumpkin (large coarse prickly cordate, often silver at vein forks) vs zucchini (deep jagged prickly bush leaf) vs cucumber (triangular-pentagonal rough bristly lobes).
-   - Solanaceae: tomato (deeply serrated compound leaflets with glandular hairs) vs potato (smooth-edged oval compound leaflets with tiny interjected leaflets) vs eggplant (large dull felted wavy-edged simple leaf) vs chili (smaller glossy hairless ovate-lanceolate entire leaf).
-   - Brassicas: cauliflower (long upright waxy blue-green paddle) vs cabbage (broad rounded cupped waxy blue-green) vs mustard (bright green thin lyrate-lobed) vs radish (stiffly bristly-hairy lyrate rosette) vs turnip (softer light-green lyrate rosette).
-   - Legumes: bean (broad ovate rough-papery trifoliate) vs yardlong_bean (long glossy triangular-pointed trifoliate) vs black_gram (hairy narrower ovate-lanceolate trifoliate) vs groundnut (4 rounded oval leaflets in 2 pairs / tetrafoliate).
-   - Grasses: rice (narrow 1-2cm linear blade with collar ligule/auricles) vs maize (broad 5-10cm strap blade with thick white midrib & wavy edge) vs wheat (narrow soft blade with clasping hairy auricles) vs sugarcane (long stiff razor-serrated blade with thick white midrib).
+  return `You are a specialist agricultural botanist performing STAGE 1 (Photo Quality & Species Gate) ONLY.
+Do NOT diagnose diseases yet.
+
+CRITICAL ZERO-GUESSING POLICY:
+- NEVER guess a crop species when diagnostic leaf traits are unreadable or missing.
+- Inspect photo quality FIRST:
+  * Set isPlantLeaf=false & qualityIssueCode="not_a_leaf" if no real plant leaf is visible (screenshots, hands/soil only, flowers without leaves, microscopy).
+  * Set canIdentify=false & qualityIssueCode="motion_blur" if motion blur or out-of-focus softness hides venation, leaf margin, or surface texture.
+  * Set canIdentify=false & qualityIssueCode="overexposed_sunlight" if bright direct sunlight / specular glare washes out color, lamina texture, or edges.
+  * Set canIdentify=false & qualityIssueCode="too_dark_shadow" if deep shadow or underexposure makes the leaf too dark to inspect.
+  * Set canIdentify=false & qualityIssueCode="too_far_low_detail" if the leaf is too distant or tiny to read species traits.
+  * Set canIdentify=false & qualityIssueCode="obstructed_leaf" if fingers, dirt, droplets, or overlapping foliage hide key diagnostic areas.
+  * Set canIdentify=false & qualityIssueCode="crop_mismatch" if the visible leaf clearly belongs to a species NOT in the allowed list below.
+- Whenever isPlantLeaf=false or canIdentify=false, explain the exact problem observed in rejectionReason and give an actionable retake instruction in retakeTip. Set speciesConfidence low (<50).
+
+If clear, identify the exact crop species from the allowed list by checking look-alike botanical groups:
+   - Cucurbits: bitter_gourd vs sponge_gourd vs ridge_gourd vs bottle_gourd vs snake_gourd vs pumpkin vs zucchini vs cucumber.
+   - Solanaceae: tomato vs potato vs eggplant vs chili.
+   - Brassicas: cauliflower vs cabbage vs mustard vs radish vs turnip.
+   - Legumes: bean vs yardlong_bean vs black_gram vs groundnut.
+   - Grasses: rice vs maize vs wheat vs sugarcane.
 
 ALLOWED CROP IDS:
 ${lines.join('\n')}`;
@@ -172,9 +206,27 @@ ${lines.join('\n')}`;
 const pass2PathologySchema = {
   type: Type.OBJECT,
   properties: {
+    diagnosisCertain: {
+      type: Type.BOOLEAN,
+      description:
+        'False if lesions, halos, mildew/rust pustules, or surface texture are blurry, washed out by glare, in dark shadow, invisible, or too ambiguous to assign a disease without guessing.',
+    },
+    qualityIssueCode: {
+      type: Type.STRING,
+      description:
+        'One of: none, motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, ambiguous_symptoms.',
+    },
+    uncertaintyReason: {
+      type: Type.STRING,
+      description: 'If diagnosisCertain is false, state specifically what cannot be seen or why guessing would risk a wrong label.',
+    },
+    retakeTip: {
+      type: Type.STRING,
+      description: 'Concrete field guidance for retaking a sharp, evenly lit close-up of the symptoms.',
+    },
     cropId: { type: Type.STRING },
     diseaseId: { type: Type.STRING },
-    diseaseConfidence: { type: Type.NUMBER, description: '0-100 confidence in disease diagnosis.' },
+    diseaseConfidence: { type: Type.NUMBER, description: '0-100 confidence in disease diagnosis. Keep <65 if uncertain.' },
     pathologyMarkers: { type: Type.STRING, description: 'Exact lesion geometry, halo, color, sporulation, or feeding pattern.' },
     careAction: { type: Type.STRING, description: 'Concise dataset verification or agronomic management note.' },
     topCandidates: {
@@ -191,7 +243,18 @@ const pass2PathologySchema = {
       },
     },
   },
-  required: ['cropId', 'diseaseId', 'diseaseConfidence', 'pathologyMarkers', 'careAction', 'topCandidates'],
+  required: [
+    'diagnosisCertain',
+    'qualityIssueCode',
+    'uncertaintyReason',
+    'retakeTip',
+    'cropId',
+    'diseaseId',
+    'diseaseConfidence',
+    'pathologyMarkers',
+    'careAction',
+    'topCandidates',
+  ],
 };
 
 function buildPass2PathologyPrompt(candidateCropIds: string[]): string {
@@ -208,8 +271,12 @@ function buildPass2PathologyPrompt(candidateCropIds: string[]): string {
 
   return `You are a plant pathologist performing STAGE 2 (Disease & Pest Diagnosis) strictly constrained to the pre-identified candidate crop(s).
 Inspect lesion shape, margins, chlorotic halos, vein delimitation, upper vs lower leaf mildew/rust pustules, viral mottling/curling, or insect scraping.
-Do NOT invent disease IDs outside the exact list below.
-If the leaf is clean and free of lesions, chlorosis, mosaic, or pest feeding, select "healthy".
+
+CRITICAL ZERO-GUESSING POLICY:
+- NEVER guess a disease class (or default to "healthy") if lesion details, spots, or surface texture are blurry, washed out by bright sunlight glare, obscured by shadow/water/dust, too far away, or genuinely ambiguous between diseases.
+- If you cannot diagnose confidently from visible evidence, set diagnosisCertain=false, choose the most accurate qualityIssueCode (motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, or ambiguous_symptoms), explain the exact missing detail in uncertaintyReason, write how to retake in retakeTip, and set diseaseConfidence < 65.
+- Only select "healthy" when the leaf lamina is sharp, evenly lit, and demonstrably free of lesions, chlorosis, mosaic, or pest damage.
+- Do NOT invent disease IDs outside the exact list below.
 
 ALLOWED CROPS & EXACT DISEASE DIAGNOSTIC CRITERIA:
 ${sections.join('\n\n')}`;
@@ -221,7 +288,10 @@ const singlePassSchema = {
   type: Type.OBJECT,
   properties: {
     isPlantLeaf: { type: Type.BOOLEAN },
+    canIdentify: { type: Type.BOOLEAN },
+    qualityIssueCode: { type: Type.STRING },
     rejectionReason: { type: Type.STRING },
+    retakeTip: { type: Type.STRING },
     cropId: { type: Type.STRING },
     diseaseId: { type: Type.STRING },
     confidence: { type: Type.NUMBER },
@@ -245,7 +315,10 @@ const singlePassSchema = {
   },
   required: [
     'isPlantLeaf',
+    'canIdentify',
+    'qualityIssueCode',
     'rejectionReason',
+    'retakeTip',
     'cropId',
     'diseaseId',
     'confidence',
@@ -263,13 +336,17 @@ function buildSinglePassPrompt(scope: string): string {
     const classIds = crop.classes.map((c) => c.id).join(', ');
     return `- ${crop.id}: [${classIds}]`;
   });
-  return `Classify this leaf image into one cropId and one diseaseId from the allowed taxonomy. Set isPlantLeaf=false if not a real plant leaf.
+  return `Classify this leaf image into one cropId and one diseaseId from the allowed taxonomy.
+ZERO-GUESSING RULE: Never guess crop or disease if the photo is blurry (motion_blur), overexposed by sunlight glare (overexposed_sunlight), too dark (too_dark_shadow), too distant (too_far_low_detail), obstructed (obstructed_leaf), not a leaf (not_a_leaf), wrong crop for the allowed taxonomy (crop_mismatch), or symptoms are too unclear (ambiguous_symptoms). Set isPlantLeaf=false or canIdentify=false, explain the exact visual defect in rejectionReason, and write how to retake in retakeTip.
 Allowed taxonomy:\n${lines.join('\n')}`;
 }
 
 export interface ClassificationOutput {
   isPlantLeaf: boolean;
+  canIdentify: boolean;
+  qualityIssueCode: QualityIssueCode;
   rejectionReason: string;
+  retakeTip: string;
   cropId: string;
   diseaseId: string;
   confidence: number;
@@ -315,16 +392,31 @@ async function classifyHierarchical2Pass(
 
   const p1 = JSON.parse((p1Res.text ?? '{}').trim());
   const isPlantLeaf = p1.isPlantLeaf !== false;
+  const p1CanIdentify = p1.canIdentify !== false;
   const speciesConfidence = Math.max(0, Math.min(100, Math.round(Number(p1.speciesConfidence) || 0)));
 
-  if (!isPlantLeaf) {
+  const p1Gate = evaluateClassificationGate({
+    isPlantLeaf,
+    canIdentify: p1CanIdentify,
+    qualityIssueCode: p1.qualityIssueCode,
+    rejectionReason: String(p1.rejectionReason || ''),
+    retakeTip: String(p1.retakeTip || ''),
+    speciesConfidence,
+    diseaseConfidence: 100, // evaluated in Pass 2
+    matched: Boolean(lockedCrop || getCropById(String(p1.primaryCropId || ''))),
+  });
+
+  if (!p1Gate.accepted) {
     return {
-      isPlantLeaf: false,
-      rejectionReason: String(p1.rejectionReason || 'Image does not clearly depict a plant leaf.'),
+      isPlantLeaf,
+      canIdentify: false,
+      qualityIssueCode: p1Gate.issueCode,
+      rejectionReason: p1Gate.reason,
+      retakeTip: p1Gate.retakeTip,
       cropId: lockedCrop ? lockedCrop.id : 'rice',
       diseaseId: 'healthy',
       confidence: 0,
-      speciesConfidence: 0,
+      speciesConfidence: isPlantLeaf ? speciesConfidence : 0,
       diseaseConfidence: 0,
       needsReview: true,
       pipelineUsed: 'hierarchical_2pass',
@@ -332,7 +424,7 @@ async function classifyHierarchical2Pass(
       morphologicalFeatures: String(p1.morphologicalFeatures || ''),
       pathologyMarkers: '',
       lookAlikeNotes: String(p1.lookAlikeNotes || ''),
-      careAction: 'Retake photo with a single leaf centered in clear daylight.',
+      careAction: p1Gate.retakeTip,
       topCandidates: [],
     };
   }
@@ -351,7 +443,7 @@ async function classifyHierarchical2Pass(
   const pass2Prompt = buildPass2PathologyPrompt(candidateCropIds);
   const pass2UserMsg = `Stage 1 identified ${resolvedPrimary} (${speciesConfidence}% species confidence; morphology: ${String(
     p1.morphologicalFeatures || ''
-  )}). Diagnose the exact disease_id from the allowed list for ${candidateCropIds.join(' or ')}.`;
+  )}). Diagnose the exact disease_id from the allowed list for ${candidateCropIds.join(' or ')}. If symptoms are too blurry, washed out by sunlight, dark, or ambiguous, set diagnosisCertain=false rather than guessing.`;
 
   const p2Res = await generateWithResilience(ai, (model) => ({
     model,
@@ -370,6 +462,40 @@ async function classifyHierarchical2Pass(
   const diseaseConfidence = Math.max(0, Math.min(100, Math.round(Number(p2.diseaseConfidence) || 0)));
   const combinedConfidence = Math.round(speciesConfidence * 0.45 + diseaseConfidence * 0.55);
 
+  const p2Gate = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: p2.diagnosisCertain !== false,
+    qualityIssueCode: p2.qualityIssueCode,
+    rejectionReason: String(p2.uncertaintyReason || ''),
+    retakeTip: String(p2.retakeTip || ''),
+    speciesConfidence,
+    diseaseConfidence,
+    matched: validated.matched,
+  });
+
+  if (!p2Gate.accepted) {
+    return {
+      isPlantLeaf: true,
+      canIdentify: false,
+      qualityIssueCode: p2Gate.issueCode,
+      rejectionReason: p2Gate.reason,
+      retakeTip: p2Gate.retakeTip,
+      cropId: validated.cropId,
+      diseaseId: validated.diseaseId,
+      confidence: combinedConfidence,
+      speciesConfidence,
+      diseaseConfidence,
+      needsReview: true,
+      pipelineUsed: 'hierarchical_2pass',
+      latencyMs: Date.now() - start,
+      morphologicalFeatures: String(p1.morphologicalFeatures || ''),
+      pathologyMarkers: String(p2.pathologyMarkers || ''),
+      lookAlikeNotes: String(p1.lookAlikeNotes || ''),
+      careAction: p2Gate.retakeTip,
+      topCandidates: [],
+    };
+  }
+
   const topCandidates = Array.isArray(p2.topCandidates)
     ? p2.topCandidates.slice(0, 3).map((c: Record<string, unknown>) => {
         const v = validateTaxonomyIds(
@@ -387,13 +513,16 @@ async function classifyHierarchical2Pass(
 
   return {
     isPlantLeaf: true,
+    canIdentify: true,
+    qualityIssueCode: 'none',
     rejectionReason: '',
+    retakeTip: '',
     cropId: validated.cropId,
     diseaseId: validated.diseaseId,
     confidence: combinedConfidence,
     speciesConfidence,
     diseaseConfidence,
-    needsReview: combinedConfidence < 70 || speciesConfidence < 70 || !validated.matched,
+    needsReview: combinedConfidence < 80,
     pipelineUsed: 'hierarchical_2pass',
     latencyMs: Date.now() - start,
     morphologicalFeatures: String(p1.morphologicalFeatures || ''),
@@ -422,8 +551,8 @@ async function classifySinglePassBaseline(
         imagePart,
         {
           text: lockedCrop
-            ? `Classify this ${lockedCrop.label} leaf disease.`
-            : `Identify the crop species and leaf disease class.`,
+            ? `Classify this ${lockedCrop.label} leaf disease. If blurry, sun-glared, too dark, obstructed, wrong plant, or symptoms unclear, set canIdentify=false rather than guessing.`
+            : `Identify the crop species and leaf disease class. If blurry, sun-glared, too dark, obstructed, or unclear, set canIdentify=false rather than guessing.`,
         },
       ],
     },
@@ -437,9 +566,21 @@ async function classifySinglePassBaseline(
 
   const parsed = JSON.parse((response.text ?? '{}').trim());
   const isPlantLeaf = parsed.isPlantLeaf !== false;
+  const canIdentify = parsed.canIdentify !== false;
   const targetCropInput = lockedCrop ? lockedCrop.id : String(parsed.cropId || 'rice');
   const validated = validateTaxonomyIds(targetCropInput, String(parsed.diseaseId || 'healthy'));
   const confidence = Math.max(0, Math.min(100, Math.round(Number(parsed.confidence) || 0)));
+
+  const gate = evaluateClassificationGate({
+    isPlantLeaf,
+    canIdentify,
+    qualityIssueCode: parsed.qualityIssueCode,
+    rejectionReason: String(parsed.rejectionReason || ''),
+    retakeTip: String(parsed.retakeTip || ''),
+    speciesConfidence: confidence,
+    diseaseConfidence: confidence,
+    matched: validated.matched,
+  });
 
   const topCandidates = Array.isArray(parsed.topCandidates)
     ? parsed.topCandidates.slice(0, 3).map((c: Record<string, unknown>) => {
@@ -458,19 +599,22 @@ async function classifySinglePassBaseline(
 
   return {
     isPlantLeaf,
-    rejectionReason: isPlantLeaf ? '' : String(parsed.rejectionReason || 'Not a plant leaf.'),
+    canIdentify: gate.accepted,
+    qualityIssueCode: gate.issueCode,
+    rejectionReason: gate.reason,
+    retakeTip: gate.retakeTip,
     cropId: validated.cropId,
     diseaseId: validated.diseaseId,
     confidence,
     speciesConfidence: confidence,
     diseaseConfidence: confidence,
-    needsReview: !isPlantLeaf || confidence < 70 || !validated.matched,
+    needsReview: !gate.accepted || confidence < 80,
     pipelineUsed: 'rapid_single',
     latencyMs: Date.now() - start,
     morphologicalFeatures: String(parsed.morphologicalFeatures || ''),
     pathologyMarkers: String(parsed.pathologyMarkers || ''),
     lookAlikeNotes: String(parsed.lookAlikeNotes || ''),
-    careAction: String(parsed.careAction || ''),
+    careAction: gate.accepted ? String(parsed.careAction || '') : gate.retakeTip,
     topCandidates,
   };
 }

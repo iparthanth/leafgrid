@@ -5,12 +5,16 @@ import { DatasetExplorer } from './components/DatasetExplorer';
 import { DeployGuide } from './components/DeployGuide';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { TaxonomyLab } from './components/TaxonomyLab';
-import { CapturedLeafSample, reassignSampleClass } from './utils/datasetLogic';
+import { CapturedLeafSample, reassignSampleClass, RetakePhotoItem } from './utils/datasetLogic';
 import {
+  clearRetakeItems,
+  deleteRetakeItemById,
   deleteSampleById,
   loadAllSamples,
+  loadRetakeItems,
   loadSettings,
   replaceAllSamples,
+  saveRetakeItem,
   saveSample,
   saveSettings,
 } from './utils/storage';
@@ -23,12 +27,14 @@ export default function App() {
   const [scope, setScope] = useState<string>(() => loadSettings().scope);
   const [mode, setMode] = useState<'precision' | 'fast'>(() => loadSettings().mode);
   const [samples, setSamples] = useState<CapturedLeafSample[]>([]);
+  const [retakeItems, setRetakeItems] = useState<RetakePhotoItem[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<{ cropId: string; diseaseId: string } | null>(null);
   const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
-    loadAllSamples().then((loaded) => {
-      setSamples(loaded);
+    Promise.all([loadAllSamples(), loadRetakeItems()]).then(([loadedSamples, loadedRetakes]) => {
+      setSamples(loadedSamples);
+      setRetakeItems(loadedRetakes);
     });
   }, []);
 
@@ -47,10 +53,28 @@ export default function App() {
     saveSample(sample);
   }, []);
 
+  const handleAddRetakeItem = useCallback((item: RetakePhotoItem) => {
+    setRetakeItems((prev) => [item, ...prev]);
+    saveRetakeItem(item);
+  }, []);
+
+  const handleRemoveRetakeItem = useCallback((id: string) => {
+    setRetakeItems((prev) => prev.filter((r) => r.id !== id));
+    deleteRetakeItemById(id);
+  }, []);
+
+  const handleClearRetakes = useCallback(() => {
+    setRetakeItems([]);
+    clearRetakeItems();
+  }, []);
+
   const handleReassignSample = useCallback((sampleId: string, cropId: string, diseaseId: string) => {
     setSamples((prev) => {
       const updated = reassignSampleClass(prev, sampleId, cropId, diseaseId);
-      replaceAllSamples(updated);
+      const changed = updated.find((s) => s.id === sampleId);
+      if (changed) {
+        saveSample(changed);
+      }
       return updated;
     });
   }, []);
@@ -62,7 +86,9 @@ export default function App() {
 
   const handleClearAll = useCallback(() => {
     setSamples([]);
+    setRetakeItems([]);
     replaceAllSamples([]);
+    clearRetakeItems();
     setSelectedFolder(null);
   }, []);
 
@@ -175,7 +201,11 @@ export default function App() {
             mode={mode}
             onModeChange={handleModeChange}
             samples={samples}
+            retakeItems={retakeItems}
             onAddSample={handleAddSample}
+            onAddRetakeItem={handleAddRetakeItem}
+            onRemoveRetakeItem={handleRemoveRetakeItem}
+            onClearRetakes={handleClearRetakes}
             onReassignSample={handleReassignSample}
             onOpenFolder={handleOpenFolder}
           />

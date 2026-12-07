@@ -118,7 +118,12 @@ test('computeBenchmarkMetrics computes crop and exact match percentages', () => 
 
 import { VERIFIED_WEB_BENCHMARK_CORPUS } from '../data/webBenchmarkCorpus';
 import { getDiseaseById } from '../data/taxonomy';
-import { computeComparisonSummary, isSampleNeedsReview, parseUpstreamApiError } from './datasetLogic';
+import {
+  computeComparisonSummary,
+  evaluateClassificationGate,
+  isSampleNeedsReview,
+  parseUpstreamApiError,
+} from './datasetLogic';
 
 test('VERIFIED_WEB_BENCHMARK_CORPUS entries map to valid taxonomy crops and classes', () => {
   assert.ok(VERIFIED_WEB_BENCHMARK_CORPUS.length >= 15);
@@ -199,4 +204,53 @@ test('parseUpstreamApiError unwraps Gemini 503/429 JSON error payloads cleanly',
   assert.equal(errGeneric.status, 500);
   assert.equal(errGeneric.retryable, false);
   assert.equal(errGeneric.message, 'Invalid image payload.');
+});
+
+test('evaluateClassificationGate rejects blurry, sun-glared, low-confidence, or non-leaf images without guessing', () => {
+  const blurry = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: false,
+    qualityIssueCode: 'motion_blur',
+    rejectionReason: 'Leaf lesions are blurred out from camera shake.',
+    retakeTip: 'Hold steady and tap the leaf to lock focus.',
+    speciesConfidence: 40,
+    diseaseConfidence: 30,
+    matched: true,
+  });
+  assert.equal(blurry.accepted, false);
+  assert.equal(blurry.issueCode, 'motion_blur');
+  assert.ok(blurry.reason.includes('blurred'));
+
+  const sunlight = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: false,
+    qualityIssueCode: 'overexposed_sunlight',
+    rejectionReason: 'Harsh sunlight glare washes out leaf color.',
+    speciesConfidence: 80,
+    diseaseConfidence: 45,
+    matched: true,
+  });
+  assert.equal(sunlight.accepted, false);
+  assert.equal(sunlight.issueCode, 'overexposed_sunlight');
+
+  const lowDiseaseConf = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: true,
+    speciesConfidence: 90,
+    diseaseConfidence: 62,
+    matched: true,
+  });
+  assert.equal(lowDiseaseConf.accepted, false);
+  assert.equal(lowDiseaseConf.issueCode, 'ambiguous_symptoms');
+
+  const clearLeaf = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: true,
+    qualityIssueCode: 'none',
+    speciesConfidence: 93,
+    diseaseConfidence: 89,
+    matched: true,
+  });
+  assert.equal(clearLeaf.accepted, true);
+  assert.equal(clearLeaf.issueCode, 'none');
 });

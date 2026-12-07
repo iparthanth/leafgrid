@@ -45,6 +45,7 @@ export const DatasetExplorer: React.FC<DatasetExplorerProps> = ({
   const [onlyReview, setOnlyReview] = useState(false);
   const [cropFilter, setCropFilter] = useState<string>('all');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(36);
 
   const reviewCount = useMemo(
     () => samples.filter((s) => isSampleNeedsReview(s)).length,
@@ -152,22 +153,24 @@ export const DatasetExplorer: React.FC<DatasetExplorerProps> = ({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {folderSamples.map((sample) => {
-              const targetCrop = getCropById(sample.cropId) ?? CROPS[0];
-              return (
-                <article
-                  key={sample.id}
-                  className="border border-slate-200 bg-white rounded-xl overflow-hidden flex flex-col"
-                >
-                  <div className="relative aspect-[4/3] bg-slate-100">
-                    <img
-                      src={sample.dataUrl}
-                      alt={sample.filename}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {folderSamples.slice(0, visibleLimit).map((sample) => {
+                const targetCrop = getCropById(sample.cropId) ?? CROPS[0];
+                return (
+                  <article
+                    key={sample.id}
+                    className="border border-slate-200 bg-white rounded-xl overflow-hidden flex flex-col"
+                  >
+                    <div className="relative aspect-[4/3] bg-slate-100">
+                      <img
+                        src={sample.dataUrl}
+                        alt={sample.filename}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    </div>
                   <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2 text-xs">
@@ -254,6 +257,18 @@ export const DatasetExplorer: React.FC<DatasetExplorerProps> = ({
                 </article>
               );
             })}
+            </div>
+            {folderSamples.length > visibleLimit && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((v) => v + 36)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[42px]"
+                >
+                  Load More ({folderSamples.length - visibleLimit} remaining)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

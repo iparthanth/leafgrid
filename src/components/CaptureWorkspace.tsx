@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Check,
   FlipHorizontal2,
@@ -7,9 +8,14 @@ import {
   Globe,
   ImagePlus,
   Loader2,
+  Pause,
+  Play,
+  RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Upload,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -24,6 +30,10 @@ import {
   ClassCountEntry,
   computeLiveClassCounts,
   makeClassKey,
+  normalizeQualityIssueCode,
+  QUALITY_ISSUE_LABELS,
+  QualityIssueCode,
+  RetakePhotoItem,
 } from '../utils/datasetLogic';
 import { captureVideoFrame, prepareImageFile } from '../utils/imagePrep';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -34,7 +44,11 @@ interface CaptureWorkspaceProps {
   mode: 'precision' | 'fast';
   onModeChange: (mode: 'precision' | 'fast') => void;
   samples: CapturedLeafSample[];
+  retakeItems: RetakePhotoItem[];
   onAddSample: (sample: CapturedLeafSample) => void;
+  onAddRetakeItem: (item: RetakePhotoItem) => void;
+  onRemoveRetakeItem: (id: string) => void;
+  onClearRetakes: () => void;
   onReassignSample: (sampleId: string, cropId: string, diseaseId: string) => void;
   onOpenFolder: (cropId: string, diseaseId: string) => void;
 }
@@ -42,10 +56,13 @@ interface CaptureWorkspaceProps {
 interface QueueItem {
   id: string;
   filename: string;
-  status: 'queued' | 'processing' | 'done' | 'error';
+  status: 'queued' | 'processing' | 'done' | 'retake' | 'error';
   error?: string;
+  issueCode?: QualityIssueCode;
   file?: File;
 }
+
+type QueueFilter = 'all' | 'retake' | 'error' | 'done';
 
 export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   scope,
@@ -53,7 +70,11 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   mode,
   onModeChange,
   samples,
+  retakeItems,
   onAddSample,
+  onAddRetakeItem,
+  onRemoveRetakeItem,
+  onClearRetakes,
   onReassignSample,
   onOpenFolder,
 }) => {
@@ -75,6 +96,11 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   } | null>(null);
 
   const [uploadQueue, setUploadQueue] = useState<QueueItem[]>([]);
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
+  const [queueDisplayLimit, setQueueDisplayLimit] = useState(40);
+  const [retakeDisplayLimit, setRetakeDisplayLimit] = useState(12);
+  const [isBatchPaused, setIsBatchPaused] = useState(false);
+  const [replacingRetakeId, setReplacingRetakeId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [ledgerSearch, setLedgerSearch] = useState('');
@@ -84,6 +110,12 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceRetakeInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingReplaceIdRef = useRef<string | null>(null);
+  const batchControlRef = useRef<{ paused: boolean; cancelled: boolean }>({
+    paused: false,
+    cancelled: false,
+  });
 
   const scopeSummary = useMemo(() => formatTaxonomySummary(scope), [scope]);
   const liveCounts = useMemo(() => computeLiveClassCounts(samples, scope), [samples, scope]);
@@ -168,7 +200,10 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       dataUrl: string,
       filename: string,
       source: 'camera' | 'upload'
-    ): Promise<CapturedLeafSample> => {
+    ): Promise<
+      | { outcome: 'sorted'; sample: CapturedLeafSample }
+      | { outcome: 'retake'; retakeItem: RetakePhotoItem }
+    > => {
       const res = await fetch('/api/classify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -183,8 +218,26 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         throw new Error(payload.error || `Classification failed (HTTP ${res.status})`);
       }
 
-      if (payload.isPlantLeaf === false) {
-        throw new Error(`Non-leaf rejected: ${payload.rejectionReason || 'No plant leaf detected. Photo was not counted.'}`);
+      if (payload.isPlantLeaf === false || payload.canIdentify === false) {
+        const issueCode = normalizeQualityIssueCode(
+          payload.qualityIssueCode || (payload.isPlantLeaf === false ? 'not_a_leaf' : 'ambiguous_symptoms')
+        );
+        const retakeItem: RetakePhotoItem = {
+          id: `retake_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          filename,
+          dataUrl,
+          capturedAt: Date.now(),
+          source,
+          issueCode,
+          reason:
+            String(payload.rejectionReason || '').trim() ||
+            'Photo quality or visibility prevented safe identification.',
+          retakeTip:
+            String(payload.retakeTip || payload.careAction || '').trim() ||
+            'Retake clearly in even daylight with the leaf centered and in sharp focus.',
+        };
+        onAddRetakeItem(retakeItem);
+        return { outcome: 'retake', retakeItem };
       }
 
       const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -226,9 +279,9 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       });
       setTimeout(() => setLastFlashKey((curr) => (curr === key ? null : curr)), 2200);
 
-      return sample;
+      return { outcome: 'sorted', sample };
     },
-    [liveCounts.byClassKey, mode, onAddSample, scope]
+    [liveCounts.byClassKey, mode, onAddRetakeItem, onAddSample, scope]
   );
 
   const handleCameraShutter = async () => {
@@ -241,7 +294,12 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setIsClassifying(true);
     setClassifyError(null);
     try {
-      await classifyAndRecord(dataUrl, `capture_${Date.now()}.jpg`, 'camera');
+      const result = await classifyAndRecord(dataUrl, `capture_${Date.now()}.jpg`, 'camera');
+      if (result.outcome === 'retake') {
+        setClassifyError(
+          `Retake Needed (${QUALITY_ISSUE_LABELS[result.retakeItem.issueCode]}): ${result.retakeItem.reason}`
+        );
+      }
     } catch (err) {
       setClassifyError(err instanceof Error ? err.message : 'Capture classification failed');
     } finally {
@@ -250,12 +308,19 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   };
 
   const processFilesBatch = async (files: FileList | File[]) => {
-    const fileList = Array.from(files).filter((f) => f.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|heic)$/i.test(f.name));
+    const fileList = Array.from(files).filter(
+      (f) => f.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|heic|heif)$/i.test(f.name)
+    );
     if (fileList.length === 0) return;
 
     setClassifyError(null);
+    setQueueFilter('all');
+    setQueueDisplayLimit(40);
+    setIsBatchPaused(false);
+    batchControlRef.current = { paused: false, cancelled: false };
+
     const items: QueueItem[] = fileList.map((f, idx) => ({
-      id: `${Date.now()}_${idx}`,
+      id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
       filename: f.name,
       status: 'queued',
       file: f,
@@ -263,30 +328,98 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setUploadQueue(items);
     setIsClassifying(true);
 
-    for (let i = 0; i < fileList.length; i++) {
-      if (i > 0) {
-        await new Promise((r) => setTimeout(r, 250));
+    // Process up to 2 photos concurrently for fast 500-1000 photo throughput,
+    // throttling briefly when upstream demand spikes occur.
+    let nextIndex = 0;
+    let cooldownUntil = 0;
+    const concurrency = Math.min(2, items.length);
+
+    const runWorker = async () => {
+      while (!batchControlRef.current.cancelled) {
+        while (batchControlRef.current.paused && !batchControlRef.current.cancelled) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (batchControlRef.current.cancelled) break;
+
+        const now = Date.now();
+        if (cooldownUntil > now) {
+          await new Promise((r) => setTimeout(r, cooldownUntil - now));
+        }
+
+        const idx = nextIndex++;
+        if (idx >= items.length) break;
+
+        const item = items[idx];
+        const file = item.file;
+        if (!file) continue;
+
+        setUploadQueue((prev) =>
+          prev.map((q) => (q.id === item.id ? { ...q, status: 'processing', error: undefined } : q))
+        );
+
+        try {
+          const dataUrl = await prepareImageFile(file);
+          const result = await classifyAndRecord(dataUrl, file.name, 'upload');
+          if (result.outcome === 'retake') {
+            setUploadQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      status: 'retake',
+                      issueCode: result.retakeItem.issueCode,
+                      error: result.retakeItem.reason,
+                      file: undefined,
+                    }
+                  : q
+              )
+            );
+          } else {
+            setUploadQueue((prev) =>
+              prev.map((q) => (q.id === item.id ? { ...q, status: 'done', file: undefined } : q))
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed';
+          if (/503|429|demand|quota|rate limit/i.test(msg)) {
+            cooldownUntil = Date.now() + 1800;
+          }
+          setUploadQueue((prev) =>
+            prev.map((q) => (q.id === item.id ? { ...q, status: 'error', error: msg } : q))
+          );
+        }
+
+        // Tiny yield to keep mobile UI responsive during huge 500-1000 file batches
+        await new Promise((r) => setTimeout(r, 120));
       }
-      const file = fileList[i];
-      const qId = items[i].id;
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+    if (batchControlRef.current.cancelled) {
       setUploadQueue((prev) =>
-        prev.map((q) => (q.id === qId ? { ...q, status: 'processing', error: undefined } : q))
+        prev.map((q) =>
+          q.status === 'queued' || q.status === 'processing'
+            ? { ...q, status: 'error', error: 'Cancelled by user' }
+            : q
+        )
       );
-      try {
-        const dataUrl = await prepareImageFile(file);
-        await classifyAndRecord(dataUrl, file.name, 'upload');
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === qId ? { ...q, status: 'done', file: undefined } : q))
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed';
-        setUploadQueue((prev) =>
-          prev.map((q) => (q.id === qId ? { ...q, status: 'error', error: msg } : q))
-        );
-        setClassifyError(msg);
-      }
     }
+
+    setIsBatchPaused(false);
     setIsClassifying(false);
+  };
+
+  const handleTogglePauseBatch = () => {
+    const next = !isBatchPaused;
+    batchControlRef.current.paused = next;
+    setIsBatchPaused(next);
+  };
+
+  const handleCancelBatch = () => {
+    batchControlRef.current.cancelled = true;
+    batchControlRef.current.paused = false;
+    setIsBatchPaused(false);
   };
 
   const handleRetryFailed = async () => {
@@ -295,6 +428,27 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       .map((item) => item.file as File);
     if (failedFiles.length > 0 && !isClassifying) {
       await processFilesBatch(failedFiles);
+    }
+  };
+
+  const handleReplaceRetakeFile = async (retakeId: string, file: File) => {
+    setReplacingRetakeId(retakeId);
+    setClassifyError(null);
+    try {
+      const dataUrl = await prepareImageFile(file);
+      const res = await classifyAndRecord(dataUrl, file.name, 'upload');
+      if (res.outcome === 'sorted') {
+        onRemoveRetakeItem(retakeId);
+      } else {
+        onRemoveRetakeItem(retakeId);
+        setClassifyError(
+          `Replacement photo still needs retake (${QUALITY_ISSUE_LABELS[res.retakeItem.issueCode]}): ${res.retakeItem.reason}`
+        );
+      }
+    } catch (err) {
+      setClassifyError(err instanceof Error ? err.message : 'Replacement classification failed');
+    } finally {
+      setReplacingRetakeId(null);
     }
   };
 
@@ -317,8 +471,24 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       if (!res.ok) {
         throw new Error(payload.error || 'Failed to classify image URL');
       }
-      if (payload.isPlantLeaf === false) {
-        throw new Error(`Non-leaf rejected: ${payload.rejectionReason || 'No plant leaf detected.'}`);
+      if (payload.isPlantLeaf === false || payload.canIdentify === false) {
+        const issueCode = normalizeQualityIssueCode(
+          payload.qualityIssueCode || (payload.isPlantLeaf === false ? 'not_a_leaf' : 'ambiguous_symptoms')
+        );
+        const retakeItem: RetakePhotoItem = {
+          id: `retake_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          filename: urlInput.trim().split('/').pop() || 'web_image.jpg',
+          dataUrl: payload.previewDataUrl,
+          capturedAt: Date.now(),
+          source: 'upload',
+          issueCode,
+          reason: String(payload.rejectionReason || 'Image quality or clarity insufficient.'),
+          retakeTip: String(payload.retakeTip || payload.careAction || 'Use a sharper, evenly lit leaf photo.'),
+        };
+        onAddRetakeItem(retakeItem);
+        setClassifyError(`Could not classify safely (${QUALITY_ISSUE_LABELS[issueCode]}): ${retakeItem.reason}`);
+        setUrlInput('');
+        return;
       }
       const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const sample: CapturedLeafSample = {
@@ -381,6 +551,33 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     }
     return liveCounts.allEntries.slice(0, 6);
   }, [liveCounts.allEntries]);
+
+  const queueStats = useMemo(() => {
+    let done = 0;
+    let retake = 0;
+    let error = 0;
+    let processing = 0;
+    let queued = 0;
+    for (const item of uploadQueue) {
+      if (item.status === 'done') done++;
+      else if (item.status === 'retake') retake++;
+      else if (item.status === 'error') error++;
+      else if (item.status === 'processing') processing++;
+      else queued++;
+    }
+    const total = uploadQueue.length;
+    const completed = done + retake + error;
+    const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+    return { total, completed, done, retake, error, processing, queued, pct };
+  }, [uploadQueue]);
+
+  const filteredQueueItems = useMemo(() => {
+    const list =
+      queueFilter === 'all'
+        ? uploadQueue
+        : uploadQueue.filter((item) => item.status === queueFilter);
+    return list;
+  }, [queueFilter, uploadQueue]);
 
   return (
     <section className="mx-auto max-w-[1400px] px-4 sm:px-6 py-5 space-y-5">
@@ -720,7 +917,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                   Upload Single or Batch Leaf Photos
                 </h2>
                 <p className="mt-1 text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-                  Select multiple photos from your Pixel 7 Pro gallery or desktop folder. Each photo is identified by species and disease class, counted live, and sorted into its class folder.
+                  Select up to 500–1,000+ leaf photos from your gallery or folder. Clear leaves are counted and sorted live; blurred, sun-glared, or unclear photos are shown separately for retake without guessing.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                   <button
@@ -736,15 +933,113 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
               </div>
 
               {uploadQueue.length > 0 && (
-                <div className="space-y-2">
-                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-60 overflow-y-auto">
-                    {uploadQueue.map((item) => (
+                <div className="space-y-3 border border-slate-200 rounded-xl p-3 sm:p-4 bg-slate-50/60" data-testid="batch-queue-panel">
+                  {/* Live Batch Telemetry & Pause/Cancel Controls */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="font-semibold text-slate-900">
+                        Batch Progress: <span className="font-mono">{queueStats.completed} / {queueStats.total}</span> ({queueStats.pct}%)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="text-emerald-800">Sorted {queueStats.done}</span>
+                        <span className="text-amber-700">Retake {queueStats.retake}</span>
+                        {queueStats.error > 0 && <span className="text-rose-700">Errors {queueStats.error}</span>}
+                      </div>
+                    </div>
+
+                    <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-700 transition-all duration-300"
+                        style={{ width: `${queueStats.pct}%` }}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(['all', 'retake', 'error', 'done'] as QueueFilter[]).map((f) => {
+                          const count =
+                            f === 'all'
+                              ? queueStats.total
+                              : f === 'retake'
+                              ? queueStats.retake
+                              : f === 'error'
+                              ? queueStats.error
+                              : queueStats.done;
+                          return (
+                            <button
+                              key={f}
+                              type="button"
+                              onClick={() => {
+                                setQueueFilter(f);
+                                setQueueDisplayLimit(40);
+                              }}
+                              className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                queueFilter === f
+                                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                  : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                              }`}
+                            >
+                              {f === 'all' ? 'All' : f === 'retake' ? 'Retake' : f === 'error' ? 'Errors' : 'Sorted'} ({count})
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isClassifying && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleTogglePauseBatch}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[34px]"
+                            >
+                              {isBatchPaused ? <Play className="h-3.5 w-3.5" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" aria-hidden="true" />}
+                              <span>{isBatchPaused ? 'Resume' : 'Pause'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCancelBatch}
+                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 min-h-[34px]"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Stop</span>
+                            </button>
+                          </>
+                        )}
+                        {!isClassifying && uploadQueue.some((q) => q.status === 'error' && q.file) && (
+                          <button
+                            type="button"
+                            onClick={handleRetryFailed}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[34px]"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Retry Failed Images ({queueStats.error})</span>
+                          </button>
+                        )}
+                        {!isClassifying && (
+                          <button
+                            type="button"
+                            onClick={() => setUploadQueue([])}
+                            className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-800"
+                          >
+                            Clear Log
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Paginated Queue Rows (Keeps 1000-photo mobile DOM fast) */}
+                  <div className="border border-slate-200 bg-white rounded-lg divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                    {filteredQueueItems.slice(0, queueDisplayLimit).map((item) => (
                       <div key={item.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-3 px-3 py-2 text-xs">
                         <span className="truncate font-mono text-slate-700 min-w-0">{item.filename}</span>
                         <span
                           className={`font-medium break-words ${
                             item.status === 'done'
                               ? 'text-emerald-700 shrink-0'
+                              : item.status === 'retake'
+                              ? 'text-amber-700 min-w-0'
                               : item.status === 'error'
                               ? 'text-rose-700 min-w-0'
                               : item.status === 'processing'
@@ -756,22 +1051,26 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                             ? 'Sorted'
                             : item.status === 'processing'
                             ? 'Analyzing…'
+                            : item.status === 'retake'
+                            ? `Retake (${QUALITY_ISSUE_LABELS[item.issueCode || 'ambiguous_symptoms']}): ${item.error}`
                             : item.status === 'error'
                             ? `Error: ${item.error}`
                             : 'Queued'}
                         </span>
                       </div>
                     ))}
+                    {filteredQueueItems.length > queueDisplayLimit && (
+                      <div className="p-2 text-center bg-slate-50">
+                        <button
+                          type="button"
+                          onClick={() => setQueueDisplayLimit((n) => n + 50)}
+                          className="text-xs font-semibold text-emerald-800 hover:underline py-1"
+                        >
+                          Show 50 more ({filteredQueueItems.length - queueDisplayLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {uploadQueue.some((q) => q.status === 'error' && q.file) && !isClassifying && (
-                    <button
-                      type="button"
-                      onClick={handleRetryFailed}
-                      className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[38px]"
-                    >
-                      Retry Failed Images
-                    </button>
-                  )}
                 </div>
               )}
             </div>
@@ -901,6 +1200,117 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                       );
                     })}
                   </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Unprocessable / Retake Gallery — Zero Wrong-Guess Protection */}
+          <input
+            ref={replaceRetakeInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={(e) => {
+              const targetId = pendingReplaceIdRef.current;
+              const file = e.target.files?.[0];
+              if (targetId && file) {
+                handleReplaceRetakeFile(targetId, file);
+              }
+              e.target.value = '';
+            }}
+          />
+          {retakeItems.length > 0 && (
+            <div className="border-t border-amber-200 bg-amber-50/50 p-4 space-y-3" data-testid="retake-gallery">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                      Needs Retake ({retakeItems.length}) — Not Added to Dataset
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Photos below were blurred, washed out by sunlight, obscured, or unclear. No wrong crop or disease was guessed—retake or replace them cleanly.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearRetakes}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-amber-50 shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Clear All</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {retakeItems.slice(0, retakeDisplayLimit).map((item) => (
+                  <article
+                    key={item.id}
+                    className="border border-amber-200 bg-white rounded-xl overflow-hidden flex flex-col"
+                  >
+                    <div className="flex gap-3 p-3 items-start">
+                      <img
+                        src={item.dataUrl}
+                        alt={`Unprocessed ${item.filename}`}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="h-20 w-20 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
+                      />
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="text-xs font-bold text-amber-800 break-words">
+                          {QUALITY_ISSUE_LABELS[item.issueCode]}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 truncate">
+                          {item.filename}
+                        </div>
+                        <p className="text-xs text-slate-800 break-words leading-snug">
+                          {item.reason}
+                        </p>
+                        <p className="text-[11px] text-slate-600 break-words leading-snug">
+                          <strong className="text-slate-700">Retake Tip:</strong> {item.retakeTip}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 border-t border-slate-100 bg-slate-50/70">
+                      <button
+                        type="button"
+                        disabled={replacingRetakeId === item.id}
+                        onClick={() => {
+                          pendingReplaceIdRef.current = item.id;
+                          replaceRetakeInputRef.current?.click();
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 min-h-[34px]"
+                      >
+                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{replacingRetakeId === item.id ? 'Checking…' : 'Retake / Replace'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onRemoveRetakeItem(item.id)}
+                        aria-label={`Dismiss ${item.filename}`}
+                        className="rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 min-h-[34px]"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+
+              {retakeItems.length > retakeDisplayLimit && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setRetakeDisplayLimit((n) => n + 12)}
+                    className="rounded-lg border border-amber-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-amber-50 min-h-[38px]"
+                  >
+                    Show More Unprocessed ({retakeItems.length - retakeDisplayLimit} remaining)
+                  </button>
                 </div>
               )}
             </div>

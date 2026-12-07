@@ -1,8 +1,9 @@
-import { CapturedLeafSample } from './datasetLogic';
+import { CapturedLeafSample, RetakePhotoItem } from './datasetLogic';
 
 const DB_NAME = 'leafgrid_dataset_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_SAMPLES = 'samples';
+const STORE_RETAKES = 'retake_items';
 const SETTINGS_KEY = 'leafgrid_settings_v1';
 
 export interface AppSettings {
@@ -21,6 +22,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_SAMPLES)) {
         db.createObjectStore(STORE_SAMPLES, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_RETAKES)) {
+        db.createObjectStore(STORE_RETAKES, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -85,6 +89,66 @@ export async function deleteSampleById(id: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_SAMPLES, 'readwrite');
       tx.objectStore(STORE_SAMPLES).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Graceful fallback
+  }
+}
+
+export async function loadRetakeItems(): Promise<RetakePhotoItem[]> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_RETAKES, 'readonly');
+      const req = tx.objectStore(STORE_RETAKES).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as RetakePhotoItem[]) || [];
+        items.sort((a, b) => b.capturedAt - a.capturedAt);
+        resolve(items);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveRetakeItem(item: RetakePhotoItem): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_RETAKES, 'readwrite');
+      tx.objectStore(STORE_RETAKES).put(item);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Graceful fallback
+  }
+}
+
+export async function deleteRetakeItemById(id: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_RETAKES, 'readwrite');
+      tx.objectStore(STORE_RETAKES).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Graceful fallback
+  }
+}
+
+export async function clearRetakeItems(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_RETAKES, 'readwrite');
+      tx.objectStore(STORE_RETAKES).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

@@ -37,6 +37,127 @@ export function isSampleNeedsReview(sample: Pick<CapturedLeafSample, 'confidence
   return false;
 }
 
+export type QualityIssueCode =
+  | 'none'
+  | 'motion_blur'
+  | 'overexposed_sunlight'
+  | 'too_dark_shadow'
+  | 'too_far_low_detail'
+  | 'obstructed_leaf'
+  | 'not_a_leaf'
+  | 'crop_mismatch'
+  | 'ambiguous_symptoms'
+  | 'low_confidence';
+
+export const QUALITY_ISSUE_LABELS: Record<QualityIssueCode, string> = {
+  none: 'Clear',
+  motion_blur: 'Blurry / Out of Focus',
+  overexposed_sunlight: 'Harsh Sunlight / Glare',
+  too_dark_shadow: 'Too Dark / Shadow',
+  too_far_low_detail: 'Too Far / Low Detail',
+  obstructed_leaf: 'Leaf Obstructed / Hidden',
+  not_a_leaf: 'Not a Plant Leaf',
+  crop_mismatch: 'Outside Active Crop Scope',
+  ambiguous_symptoms: 'Unclear / Ambiguous Symptoms',
+  low_confidence: 'Low Certainty — Cannot Guess',
+};
+
+const VALID_ISSUE_CODES = new Set<QualityIssueCode>(Object.keys(QUALITY_ISSUE_LABELS) as QualityIssueCode[]);
+
+export function normalizeQualityIssueCode(raw: unknown): QualityIssueCode {
+  const s = String(raw || '').trim() as QualityIssueCode;
+  return VALID_ISSUE_CODES.has(s) ? s : 'none';
+}
+
+export interface RetakePhotoItem {
+  id: string;
+  filename: string;
+  dataUrl: string;
+  capturedAt: number;
+  source: 'camera' | 'upload';
+  issueCode: QualityIssueCode;
+  reason: string;
+  retakeTip: string;
+}
+
+export function evaluateClassificationGate(input: {
+  isPlantLeaf: boolean;
+  canIdentify: boolean;
+  qualityIssueCode?: unknown;
+  rejectionReason?: string;
+  retakeTip?: string;
+  speciesConfidence: number;
+  diseaseConfidence: number;
+  matched: boolean;
+}): {
+  accepted: boolean;
+  issueCode: QualityIssueCode;
+  reason: string;
+  retakeTip: string;
+} {
+  const rawCode = normalizeQualityIssueCode(input.qualityIssueCode);
+  const reasonClean = (input.rejectionReason || '').trim();
+  const tipClean = (input.retakeTip || '').trim();
+
+  if (!input.isPlantLeaf) {
+    return {
+      accepted: false,
+      issueCode: rawCode !== 'none' ? rawCode : 'not_a_leaf',
+      reason: reasonClean || 'No clear plant leaf is visible in this photo.',
+      retakeTip: tipClean || 'Center a single plant leaf in the frame and retake.',
+    };
+  }
+
+  if (!input.canIdentify) {
+    return {
+      accepted: false,
+      issueCode: rawCode !== 'none' ? rawCode : 'ambiguous_symptoms',
+      reason:
+        reasonClean ||
+        'Leaf details or symptoms are too unclear (blur, glare, shadow, or obstruction) to classify reliably.',
+      retakeTip: tipClean || 'Hold steady in shaded natural light and frame the leaf close enough to read veins and spots.',
+    };
+  }
+
+  if (!input.matched) {
+    return {
+      accepted: false,
+      issueCode: 'crop_mismatch',
+      reason: reasonClean || 'This leaf does not match any allowed crop or disease class in the selected scope.',
+      retakeTip: tipClean || 'Switch Active Dataset Scope to All Crops or retake if the wrong plant was captured.',
+    };
+  }
+
+  if (input.speciesConfidence < 72) {
+    return {
+      accepted: false,
+      issueCode: rawCode !== 'none' ? rawCode : 'low_confidence',
+      reason:
+        reasonClean ||
+        `Crop species certainty is too low (${input.speciesConfidence}%) to record without risking a wrong crop folder.`,
+      retakeTip: tipClean || 'Capture more of the whole leaf blade, margin, and petiole/collar so species traits are visible.',
+    };
+  }
+
+  if (input.diseaseConfidence < 70) {
+    return {
+      accepted: false,
+      issueCode: rawCode !== 'none' ? rawCode : 'ambiguous_symptoms',
+      reason:
+        reasonClean ||
+        `Disease symptoms are too uncertain (${input.diseaseConfidence}%) to label without guessing.`,
+      retakeTip: tipClean || 'Retake slightly closer in even diffused light showing lesions or healthy tissue sharply.',
+    };
+  }
+
+  return {
+    accepted: true,
+    issueCode: 'none',
+    reason: '',
+    retakeTip: '',
+  };
+}
+
 export interface ClassCountEntry {
   key: string; // `${cropId}::${diseaseId}`
   cropId: string;
