@@ -1,0 +1,309 @@
+import { CROPS, getCropsForScope, getCropById, getDiseaseById } from '../data/taxonomy';
+
+export interface CandidateMatch {
+  cropId: string;
+  diseaseId: string;
+  confidence: number;
+  rationale: string;
+}
+
+export interface CapturedLeafSample {
+  id: string;
+  filename: string;
+  dataUrl: string;
+  capturedAt: number;
+  source: 'camera' | 'upload';
+  cropId: string;
+  diseaseId: string;
+  confidence: number;
+  speciesConfidence?: number;
+  diseaseConfidence?: number;
+  needsReview?: boolean;
+  pipelineUsed?: 'hierarchical_2pass' | 'rapid_single';
+  morphologicalFeatures: string;
+  pathologyMarkers: string;
+  isLookAlikeChecked: boolean;
+  lookAlikeNotes: string;
+  careAction: string;
+  topCandidates: CandidateMatch[];
+  verifiedByUser: boolean;
+}
+
+export function isSampleNeedsReview(sample: Pick<CapturedLeafSample, 'confidence' | 'speciesConfidence' | 'needsReview' | 'verifiedByUser'>): boolean {
+  if (sample.verifiedByUser) return false;
+  if (sample.needsReview) return true;
+  if (sample.confidence < 70) return true;
+  if (typeof sample.speciesConfidence === 'number' && sample.speciesConfidence < 70) return true;
+  return false;
+}
+
+export interface ClassCountEntry {
+  key: string; // `${cropId}::${diseaseId}`
+  cropId: string;
+  cropLabel: string;
+  diseaseId: string;
+  diseaseLabel: string;
+  pathogenType: string;
+  count: number;
+  verifiedCount: number;
+}
+
+export interface CropCountSummary {
+  cropId: string;
+  cropLabel: string;
+  totalCount: number;
+  classes: ClassCountEntry[];
+}
+
+export function makeClassKey(cropId: string, diseaseId: string): string {
+  return `${cropId}::${diseaseId}`;
+}
+
+export function computeLiveClassCounts(
+  samples: CapturedLeafSample[],
+  scope: string
+): {
+  totalSamples: number;
+  activeClassCount: number;
+  byClassKey: Record<string, ClassCountEntry>;
+  byCrop: CropCountSummary[];
+  allEntries: ClassCountEntry[];
+} {
+  const scopedCrops = getCropsForScope(scope);
+  const byClassKey: Record<string, ClassCountEntry> = {};
+
+  for (const crop of scopedCrops) {
+    for (const cls of crop.classes) {
+      const key = makeClassKey(crop.id, cls.id);
+      byClassKey[key] = {
+        key,
+        cropId: crop.id,
+        cropLabel: crop.label,
+        diseaseId: cls.id,
+        diseaseLabel: cls.label,
+        pathogenType: cls.pathogenType,
+        count: 0,
+        verifiedCount: 0,
+      };
+    }
+  }
+
+  let scopedTotal = 0;
+  for (const sample of samples) {
+    const key = makeClassKey(sample.cropId, sample.diseaseId);
+    if (byClassKey[key]) {
+      byClassKey[key].count += 1;
+      if (sample.verifiedByUser) {
+        byClassKey[key].verifiedCount += 1;
+      }
+      scopedTotal += 1;
+    }
+  }
+
+  const byCrop: CropCountSummary[] = scopedCrops.map((crop) => {
+    const classes = crop.classes.map((cls) => byClassKey[makeClassKey(crop.id, cls.id)]);
+    const totalCount = classes.reduce((sum, entry) => sum + entry.count, 0);
+    return {
+      cropId: crop.id,
+      cropLabel: crop.label,
+      totalCount,
+      classes,
+    };
+  });
+
+  const allEntries = Object.values(byClassKey);
+  const activeClassCount = allEntries.filter((e) => e.count > 0).length;
+
+  return {
+    totalSamples: scopedTotal,
+    activeClassCount,
+    byClassKey,
+    byCrop,
+    allEntries,
+  };
+}
+
+export function reassignSampleClass(
+  samples: CapturedLeafSample[],
+  sampleId: string,
+  newCropId: string,
+  newDiseaseId: string
+): CapturedLeafSample[] {
+  const crop = getCropById(newCropId);
+  const disease = getDiseaseById(newCropId, newDiseaseId);
+  if (!crop || !disease) {
+    return samples;
+  }
+
+  return samples.map((s) => {
+    if (s.id !== sampleId) return s;
+    const ext = s.filename.split('.').pop() || 'jpg';
+    const baseId = s.id.slice(0, 8);
+    return {
+      ...s,
+      cropId: newCropId,
+      diseaseId: newDiseaseId,
+      verifiedByUser: true,
+      filename: `${newCropId}_${newDiseaseId}_${baseId}.${ext}`,
+    };
+  });
+}
+
+export function buildDatasetFolderPath(sample: Pick<CapturedLeafSample, 'cropId' | 'diseaseId' | 'filename'>): string {
+  return `${sample.cropId}/${sample.diseaseId}/${sample.filename}`;
+}
+
+export function buildDatasetCsvManifest(samples: CapturedLeafSample[]): string {
+  const header = [
+    'id',
+    'folder_path',
+    'crop_id',
+    'crop_label',
+    'disease_id',
+    'disease_label',
+    'confidence',
+    'verified_by_user',
+    'source',
+    'captured_at_iso',
+    'morphological_features',
+    'pathology_markers',
+  ].join(',');
+
+  const escapeCsv = (val: string | number | boolean): string => {
+    const s = String(val ?? '');
+    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+
+  const rows = samples.map((sample) => {
+    const crop = getCropById(sample.cropId);
+    const disease = getDiseaseById(sample.cropId, sample.diseaseId);
+    return [
+      escapeCsv(sample.id),
+      escapeCsv(buildDatasetFolderPath(sample)),
+      escapeCsv(sample.cropId),
+      escapeCsv(crop?.label ?? sample.cropId),
+      escapeCsv(sample.diseaseId),
+      escapeCsv(disease?.label ?? sample.diseaseId),
+      escapeCsv(sample.confidence),
+      escapeCsv(sample.verifiedByUser),
+      escapeCsv(sample.source),
+      escapeCsv(new Date(sample.capturedAt).toISOString()),
+      escapeCsv(sample.morphologicalFeatures),
+      escapeCsv(sample.pathologyMarkers),
+    ].join(',');
+  });
+
+  return [header, ...rows].join('\n');
+}
+
+export function validateTaxonomyIds(cropId: string, diseaseId: string): {
+  cropId: string;
+  diseaseId: string;
+  matched: boolean;
+} {
+  const exactCrop = CROPS.find((c) => c.id === cropId);
+  if (exactCrop) {
+    const exactDisease = exactCrop.classes.find((d) => d.id === diseaseId);
+    if (exactDisease) {
+      return { cropId: exactCrop.id, diseaseId: exactDisease.id, matched: true };
+    }
+    // Fallback to healthy or first class of that crop if unknown disease string returned
+    const healthy = exactCrop.classes.find((d) => d.id === 'healthy');
+    return {
+      cropId: exactCrop.id,
+      diseaseId: healthy ? healthy.id : exactCrop.classes[0].id,
+      matched: false,
+    };
+  }
+  return {
+    cropId: 'rice',
+    diseaseId: 'healthy',
+    matched: false,
+  };
+}
+
+export interface BenchmarkCaseResult {
+  caseId: string;
+  expectedCropId: string;
+  expectedDiseaseId: string;
+  predictedCropId: string;
+  predictedDiseaseId: string;
+  cropCorrect: boolean;
+  diseaseCorrect: boolean;
+  exactMatch: boolean;
+  confidence: number;
+}
+
+export function computeBenchmarkMetrics(results: BenchmarkCaseResult[]): {
+  total: number;
+  cropAccuracyPct: number;
+  exactAccuracyPct: number;
+  avgConfidence: number;
+} {
+  if (results.length === 0) {
+    return { total: 0, cropAccuracyPct: 0, exactAccuracyPct: 0, avgConfidence: 0 };
+  }
+  const cropHits = results.filter((r) => r.cropCorrect).length;
+  const exactHits = results.filter((r) => r.exactMatch).length;
+  const confSum = results.reduce((acc, r) => acc + r.confidence, 0);
+  return {
+    total: results.length,
+    cropAccuracyPct: Math.round((cropHits / results.length) * 1000) / 10,
+    exactAccuracyPct: Math.round((exactHits / results.length) * 1000) / 10,
+    avgConfidence: Math.round((confSum / results.length) * 10) / 10,
+  };
+}
+
+export interface BenchmarkComparisonRow {
+  caseId: string;
+  expectedCropId: string;
+  expectedDiseaseId: string;
+  hierarchicalCropId: string;
+  hierarchicalDiseaseId: string;
+  hierarchicalConfidence: number;
+  hierarchicalCropCorrect: boolean;
+  hierarchicalExactMatch: boolean;
+  hierarchicalLatencyMs: number;
+  baselineCropId: string;
+  baselineDiseaseId: string;
+  baselineConfidence: number;
+  baselineCropCorrect: boolean;
+  baselineExactMatch: boolean;
+  baselineLatencyMs: number;
+}
+
+export function computeComparisonSummary(rows: BenchmarkComparisonRow[]): {
+  total: number;
+  hierarchicalCropPct: number;
+  hierarchicalExactPct: number;
+  baselineCropPct: number;
+  baselineExactPct: number;
+  hierarchicalWins: number;
+} {
+  if (rows.length === 0) {
+    return {
+      total: 0,
+      hierarchicalCropPct: 0,
+      hierarchicalExactPct: 0,
+      baselineCropPct: 0,
+      baselineExactPct: 0,
+      hierarchicalWins: 0,
+    };
+  }
+  const hCrop = rows.filter((r) => r.hierarchicalCropCorrect).length;
+  const hExact = rows.filter((r) => r.hierarchicalExactMatch).length;
+  const bCrop = rows.filter((r) => r.baselineCropCorrect).length;
+  const bExact = rows.filter((r) => r.baselineExactMatch).length;
+  const wins = rows.filter((r) => r.hierarchicalExactMatch && !r.baselineExactMatch).length;
+  return {
+    total: rows.length,
+    hierarchicalCropPct: Math.round((hCrop / rows.length) * 1000) / 10,
+    hierarchicalExactPct: Math.round((hExact / rows.length) * 1000) / 10,
+    baselineCropPct: Math.round((bCrop / rows.length) * 1000) / 10,
+    baselineExactPct: Math.round((bExact / rows.length) * 1000) / 10,
+    hierarchicalWins: wins,
+  };
+}

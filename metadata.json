@@ -1,0 +1,6 @@
+{
+  "name": "LeafGrid",
+  "description": "Real-time field leaf capture, crop species disambiguation, and plant disease dataset collector across 33+ crops and 220+ pathology classes.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
