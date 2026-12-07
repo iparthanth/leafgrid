@@ -3,6 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <script>
+      window.addEventListener('error', function (e) {
+        if (e && typeof e.filename === 'string' && e.filename.indexOf('chrome-extension://') === 0) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }, true);
+    </script>
     <title>LeafGrid — Field Leaf &amp; Disease Dataset Collector</title>
     <meta name="description" content="Real-time field leaf capture, crop species disambiguation, and plant disease dataset collector across 33+ crops and 220+ pathology classes." />
     <meta property="og:title" content="LeafGrid — Field Leaf &amp; Disease Dataset Collector" />
