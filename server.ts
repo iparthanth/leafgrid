@@ -373,11 +373,88 @@ async function classifyHierarchical2Pass(
   const lockedCrop = scope.startsWith('crop:') ? scopedCrops[0] : scope === 'rice_9' ? scopedCrops[0] : null;
   const imagePart = { inlineData: { mimeType: mimeType || 'image/jpeg', data: base64Data } };
 
-  // PASS 1: Species & Anti-Hallucination Gate
+  // Optimization: When scope locks to a single crop (e.g. rice_9 or crop:tomato),
+  // combine leaf quality gate + crop match + pathology into 1 precision call instead of 2 sequential calls.
+  if (lockedCrop) {
+    const lockedPrompt = `${buildPass2PathologyPrompt([lockedCrop.id])}
+
+ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
+- Verify the photo shows a sharp, well-lit ${lockedCrop.label} (${lockedCrop.scientificName}) leaf.
+- Set diagnosisCertain=false & qualityIssueCode to one of [motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, not_a_leaf, crop_mismatch, ambiguous_symptoms] if the leaf is blurry, sun-glared, in deep shadow, obstructed, not a plant leaf, belongs to a DIFFERENT crop species, or lesions are unclear.
+- Write the exact visual problem in uncertaintyReason and clear retake instructions in retakeTip.`;
+
+    const lockedRes = await generateWithResilience(ai, (model) => ({
+      model,
+      contents: {
+        parts: [
+          imagePart,
+          {
+            text: `Verify this is a clear ${lockedCrop.label} leaf and diagnose the exact disease_id. Never guess if blurry, glared by sunlight, or uncertain.`,
+          },
+        ],
+      },
+      config: {
+        systemInstruction: lockedPrompt,
+        responseMimeType: 'application/json',
+        responseSchema: pass2PathologySchema,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+      },
+    }));
+
+    const pLocked = JSON.parse((lockedRes.text ?? '{}').trim());
+    const validated = validateTaxonomyIds(lockedCrop.id, String(pLocked.diseaseId || 'healthy'));
+    const diseaseConfidence = Math.max(0, Math.min(100, Math.round(Number(pLocked.diseaseConfidence) || 0)));
+    const issueStr = String(pLocked.qualityIssueCode || 'none');
+    const isNotLeaf = issueStr === 'not_a_leaf';
+
+    const gate = evaluateClassificationGate({
+      isPlantLeaf: !isNotLeaf,
+      canIdentify: pLocked.diagnosisCertain !== false,
+      qualityIssueCode: issueStr,
+      rejectionReason: String(pLocked.uncertaintyReason || ''),
+      retakeTip: String(pLocked.retakeTip || ''),
+      speciesConfidence: isNotLeaf ? 0 : Math.max(diseaseConfidence, issueStr === 'crop_mismatch' ? 35 : 90),
+      diseaseConfidence,
+      matched: validated.matched,
+    });
+
+    const topCandidates = Array.isArray(pLocked.topCandidates)
+      ? pLocked.topCandidates.slice(0, 3).map((c: Record<string, unknown>) => {
+          const v = validateTaxonomyIds(lockedCrop.id, String(c.diseaseId || validated.diseaseId));
+          return {
+            cropId: v.cropId,
+            diseaseId: v.diseaseId,
+            confidence: Math.max(0, Math.min(100, Math.round(Number(c.confidence) || 0))),
+            rationale: String(c.rationale || ''),
+          };
+        })
+      : [];
+
+    return {
+      isPlantLeaf: !isNotLeaf,
+      canIdentify: gate.accepted,
+      qualityIssueCode: gate.issueCode,
+      rejectionReason: gate.reason,
+      retakeTip: gate.retakeTip,
+      cropId: validated.cropId,
+      diseaseId: validated.diseaseId,
+      confidence: gate.accepted ? diseaseConfidence : 0,
+      speciesConfidence: gate.accepted ? 95 : 0,
+      diseaseConfidence,
+      needsReview: !gate.accepted || diseaseConfidence < 80,
+      pipelineUsed: 'hierarchical_2pass',
+      latencyMs: Date.now() - start,
+      morphologicalFeatures: `${lockedCrop.label} locked-scope verification`,
+      pathologyMarkers: String(pLocked.pathologyMarkers || ''),
+      lookAlikeNotes: `Single-crop lock (${lockedCrop.label})`,
+      careAction: gate.accepted ? String(pLocked.careAction || '') : gate.retakeTip,
+      topCandidates: gate.accepted ? topCandidates : [],
+    };
+  }
+
+  // PASS 1 (Un-locked multi-crop scope): Species & Anti-Hallucination Gate
   const pass1Prompt = buildPass1SpeciesPrompt(scope);
-  const pass1UserMsg = lockedCrop
-    ? `Verify this is a real plant leaf and inspect its morphology against locked crop ${lockedCrop.label} (${lockedCrop.id}).`
-    : `Verify this is a real plant leaf, identify its exact botanical crop species, and rule out look-alikes.`;
+  const pass1UserMsg = `Verify this is a real plant leaf, identify its exact botanical crop species, and rule out look-alikes.`;
 
   const p1Res = await generateWithResilience(ai, (model) => ({
     model,
@@ -386,7 +463,7 @@ async function classifyHierarchical2Pass(
       systemInstruction: pass1Prompt,
       responseMimeType: 'application/json',
       responseSchema: pass1SpeciesSchema,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
     },
   }));
 
@@ -403,7 +480,7 @@ async function classifyHierarchical2Pass(
     retakeTip: String(p1.retakeTip || ''),
     speciesConfidence,
     diseaseConfidence: 100, // evaluated in Pass 2
-    matched: Boolean(lockedCrop || getCropById(String(p1.primaryCropId || ''))),
+    matched: Boolean(getCropById(String(p1.primaryCropId || ''))),
   });
 
   if (!p1Gate.accepted) {
@@ -413,7 +490,7 @@ async function classifyHierarchical2Pass(
       qualityIssueCode: p1Gate.issueCode,
       rejectionReason: p1Gate.reason,
       retakeTip: p1Gate.retakeTip,
-      cropId: lockedCrop ? lockedCrop.id : 'rice',
+      cropId: 'rice',
       diseaseId: 'healthy',
       confidence: 0,
       speciesConfidence: isPlantLeaf ? speciesConfidence : 0,
@@ -429,13 +506,11 @@ async function classifyHierarchical2Pass(
     };
   }
 
-  const resolvedPrimary = lockedCrop
-    ? lockedCrop.id
-    : getCropById(String(p1.primaryCropId || ''))?.id ?? scopedCrops[0].id;
+  const resolvedPrimary = getCropById(String(p1.primaryCropId || ''))?.id ?? scopedCrops[0].id;
   const resolvedSecondary = getCropById(String(p1.secondaryCropId || ''))?.id;
 
   const candidateCropIds =
-    !lockedCrop && speciesConfidence < 82 && resolvedSecondary && resolvedSecondary !== resolvedPrimary
+    speciesConfidence < 82 && resolvedSecondary && resolvedSecondary !== resolvedPrimary
       ? [resolvedPrimary, resolvedSecondary]
       : [resolvedPrimary];
 
@@ -452,12 +527,12 @@ async function classifyHierarchical2Pass(
       systemInstruction: pass2Prompt,
       responseMimeType: 'application/json',
       responseSchema: pass2PathologySchema,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
     },
   }));
 
   const p2 = JSON.parse((p2Res.text ?? '{}').trim());
-  const targetCropInput = lockedCrop ? lockedCrop.id : String(p2.cropId || resolvedPrimary);
+  const targetCropInput = String(p2.cropId || resolvedPrimary);
   const validated = validateTaxonomyIds(targetCropInput, String(p2.diseaseId || 'healthy'));
   const diseaseConfidence = Math.max(0, Math.min(100, Math.round(Number(p2.diseaseConfidence) || 0)));
   const combinedConfidence = Math.round(speciesConfidence * 0.45 + diseaseConfidence * 0.55);
@@ -499,7 +574,7 @@ async function classifyHierarchical2Pass(
   const topCandidates = Array.isArray(p2.topCandidates)
     ? p2.topCandidates.slice(0, 3).map((c: Record<string, unknown>) => {
         const v = validateTaxonomyIds(
-          lockedCrop ? lockedCrop.id : String(c.cropId || validated.cropId),
+          String(c.cropId || validated.cropId),
           String(c.diseaseId || validated.diseaseId)
         );
         return {
@@ -619,6 +694,155 @@ async function classifySinglePassBaseline(
   };
 }
 
+// ---------- MULTI-IMAGE BATCH CLASSIFIER (4-6 PHOTOS PER GEMINI CALL) ----------
+
+const batchClassificationSchema = {
+  type: Type.ARRAY,
+  items: {
+    type: Type.OBJECT,
+    properties: {
+      index: { type: Type.INTEGER, description: '0-based PHOTO_INDEX from the prompt.' },
+      isPlantLeaf: { type: Type.BOOLEAN },
+      canIdentify: { type: Type.BOOLEAN },
+      qualityIssueCode: { type: Type.STRING },
+      rejectionReason: { type: Type.STRING },
+      retakeTip: { type: Type.STRING },
+      cropId: { type: Type.STRING },
+      diseaseId: { type: Type.STRING },
+      confidence: { type: Type.NUMBER },
+      pathologyMarkers: { type: Type.STRING },
+    },
+    required: [
+      'index',
+      'isPlantLeaf',
+      'canIdentify',
+      'qualityIssueCode',
+      'rejectionReason',
+      'retakeTip',
+      'cropId',
+      'diseaseId',
+      'confidence',
+      'pathologyMarkers',
+    ],
+  },
+};
+
+function buildBatchPrompt(scope: string): string {
+  const scopedCrops = getCropsForScope(scope);
+  const lines = scopedCrops.map((crop) => {
+    const clsList = crop.classes.map((c) => `${c.id} (${c.visualMarkers})`).join('; ');
+    return `- ${crop.id} [${crop.label}]: ${clsList}`;
+  });
+  return `You are classifying a numbered batch of field leaf photos (PHOTO_INDEX 0, 1, 2...).
+Return ONE JSON object for EVERY index in order.
+
+STRICT ZERO-GUESSING POLICY FOR EACH IMAGE:
+- Never guess crop or disease if that photo has motion blur (motion_blur), harsh sunlight glare (overexposed_sunlight), deep dark shadow (too_dark_shadow), leaf too small/far (too_far_low_detail), hand/dirt/leaf obstruction (obstructed_leaf), is not a plant leaf (not_a_leaf), belongs to a crop outside the allowed list (crop_mismatch), or shows unclear/ambiguous symptoms (ambiguous_symptoms).
+- Whenever a photo cannot be classified cleanly with high confidence, set canIdentify=false (or isPlantLeaf=false), pick the matching qualityIssueCode, explain the actual problem seen in THAT photo inside rejectionReason, and give a short retake instruction in retakeTip.
+
+ALLOWED CROPS & DISEASE MARKERS:
+${lines.join('\n')}`;
+}
+
+async function classifyBatchChunk(
+  items: Array<{ id: string; base64: string; mimeType: string }>,
+  scope: string,
+  mode: 'precision' | 'fast'
+): Promise<Array<{ id: string; result?: ClassificationOutput; error?: string }>> {
+  const start = Date.now();
+  const ai = getGeminiClient();
+  const scopedCrops = getCropsForScope(scope);
+  const lockedCrop = scope.startsWith('crop:') ? scopedCrops[0] : scope === 'rice_9' ? scopedCrops[0] : null;
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
+    {
+      text: `Analyze all ${items.length} photos below (indices 0 through ${items.length - 1})${
+        lockedCrop ? ` under locked crop ${lockedCrop.label} (${lockedCrop.id})` : ''
+      }. Output exactly ${items.length} results matching each PHOTO_INDEX.`,
+    },
+  ];
+
+  items.forEach((item, idx) => {
+    parts.push({ text: `PHOTO_INDEX ${idx}:` });
+    parts.push({
+      inlineData: {
+        mimeType: item.mimeType || 'image/jpeg',
+        data: item.base64,
+      },
+    });
+  });
+
+  const response = await generateWithResilience(ai, (model) => ({
+    model,
+    contents: { parts },
+    config: {
+      systemInstruction: buildBatchPrompt(scope),
+      responseMimeType: 'application/json',
+      responseSchema: batchClassificationSchema,
+      thinkingConfig: {
+        thinkingLevel: mode === 'precision' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      },
+    },
+  }));
+
+  const rawArray = JSON.parse((response.text ?? '[]').trim());
+  const byIndex = new Map<number, Record<string, unknown>>();
+  if (Array.isArray(rawArray)) {
+    for (const row of rawArray) {
+      if (row && typeof row.index === 'number') {
+        byIndex.set(row.index, row as Record<string, unknown>);
+      }
+    }
+  }
+
+  const latencyMs = Math.round((Date.now() - start) / Math.max(1, items.length));
+
+  return items.map((item, idx) => {
+    const parsed = byIndex.get(idx);
+    if (!parsed) {
+      return { id: item.id, error: 'Model omitted this photo from batch response. Tap Retry Failed.' };
+    }
+    const isPlantLeaf = parsed.isPlantLeaf !== false;
+    const canIdentify = parsed.canIdentify !== false;
+    const targetCropInput = lockedCrop ? lockedCrop.id : String(parsed.cropId || 'rice');
+    const validated = validateTaxonomyIds(targetCropInput, String(parsed.diseaseId || 'healthy'));
+    const confidence = Math.max(0, Math.min(100, Math.round(Number(parsed.confidence) || 0)));
+
+    const gate = evaluateClassificationGate({
+      isPlantLeaf,
+      canIdentify,
+      qualityIssueCode: parsed.qualityIssueCode,
+      rejectionReason: String(parsed.rejectionReason || ''),
+      retakeTip: String(parsed.retakeTip || ''),
+      speciesConfidence: confidence,
+      diseaseConfidence: confidence,
+      matched: validated.matched,
+    });
+
+    const out: ClassificationOutput = {
+      isPlantLeaf,
+      canIdentify: gate.accepted,
+      qualityIssueCode: gate.issueCode,
+      rejectionReason: gate.reason,
+      retakeTip: gate.retakeTip,
+      cropId: validated.cropId,
+      diseaseId: validated.diseaseId,
+      confidence,
+      speciesConfidence: confidence,
+      diseaseConfidence: confidence,
+      needsReview: !gate.accepted || confidence < 80,
+      pipelineUsed: mode === 'precision' ? 'hierarchical_2pass' : 'rapid_single',
+      latencyMs,
+      morphologicalFeatures: lockedCrop ? `${lockedCrop.label} batch field pass` : `${validated.cropId} batch pass`,
+      pathologyMarkers: String(parsed.pathologyMarkers || ''),
+      lookAlikeNotes: '',
+      careAction: gate.accepted ? '' : gate.retakeTip,
+      topCandidates: [],
+    };
+    return { id: item.id, result: out };
+  });
+}
+
 async function fetchPublicImageAsBase64(imageUrl: string): Promise<{ base64: string; mimeType: string }> {
   if (!isSafePublicUrl(imageUrl)) {
     throw new Error('A valid public http/https image URL is required.');
@@ -678,6 +902,41 @@ async function startServer() {
         ? { status: err.statusCode, message: err.message }
         : parseUpstreamApiError(err);
       console.error('[api/classify] error:', parsed.message);
+      return res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  app.post('/api/classify-batch', async (req, res) => {
+    try {
+      const { items, scope = 'rice_9', mode = 'fast' } = req.body ?? {};
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: 'items array is required.' });
+      }
+      if (items.length > 8) {
+        return res.status(400).json({ error: 'Maximum 8 images per /api/classify-batch request.' });
+      }
+      const prepared = items.map((entry: { id?: unknown; imageDataUrl?: unknown }, idx: number) => {
+        const { base64, mimeType } = parseDataUrl(String(entry?.imageDataUrl || ''));
+        return {
+          id: String(entry?.id || idx),
+          base64,
+          mimeType,
+        };
+      });
+      if (prepared.some((p) => !p.base64 || p.base64.length < 32)) {
+        return res.status(400).json({ error: 'One or more batch items have invalid image data.' });
+      }
+      const results = await classifyBatchChunk(
+        prepared,
+        String(scope),
+        mode === 'precision' ? 'precision' : 'fast'
+      );
+      return res.json({ results });
+    } catch (err: unknown) {
+      const parsed = err instanceof UpstreamAiError
+        ? { status: err.statusCode, message: err.message }
+        : parseUpstreamApiError(err);
+      console.error('[api/classify-batch] error:', parsed.message);
       return res.status(parsed.status).json({ error: parsed.message });
     }
   });

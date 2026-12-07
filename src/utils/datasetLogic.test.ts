@@ -119,6 +119,7 @@ test('computeBenchmarkMetrics computes crop and exact match percentages', () => 
 import { VERIFIED_WEB_BENCHMARK_CORPUS } from '../data/webBenchmarkCorpus';
 import { getDiseaseById } from '../data/taxonomy';
 import {
+  computeClassBalanceSummary,
   computeComparisonSummary,
   evaluateClassificationGate,
   isSampleNeedsReview,
@@ -253,4 +254,22 @@ test('evaluateClassificationGate rejects blurry, sun-glared, low-confidence, or 
   });
   assert.equal(clearLeaf.accepted, true);
   assert.equal(clearLeaf.issueCode, 'none');
+});
+
+test('computeClassBalanceSummary tracks completed vs remaining classes and crop varieties', () => {
+  const counts = computeLiveClassCounts(
+    [
+      makeSample({ id: '1', cropId: 'rice', diseaseId: 'blast' }),
+      makeSample({ id: '2', cropId: 'rice', diseaseId: 'blast' }),
+      makeSample({ id: '3', cropId: 'rice', diseaseId: 'tungro' }),
+    ],
+    'rice_9'
+  );
+  const balance = computeClassBalanceSummary(counts.byCrop, counts.allEntries, 2);
+  assert.equal(balance.completedClasses, 1); // blast has 2/2
+  assert.equal(balance.inProgressClasses, 1); // tungro has 1/2
+  assert.equal(balance.emptyClasses, 7);
+  assert.equal(balance.totalNeededRemaining, 1 + 7 * 2);
+  assert.equal(balance.cropBalances[0].completedClasses, 1);
+  assert.equal(balance.cropBalances[0].isComplete, false);
 });

@@ -28,6 +28,7 @@ import {
 import {
   CapturedLeafSample,
   ClassCountEntry,
+  computeClassBalanceSummary,
   computeLiveClassCounts,
   makeClassKey,
   normalizeQualityIssueCode,
@@ -43,6 +44,8 @@ interface CaptureWorkspaceProps {
   onScopeChange: (scope: string) => void;
   mode: 'precision' | 'fast';
   onModeChange: (mode: 'precision' | 'fast') => void;
+  targetPerClass: number;
+  onTargetPerClassChange: (target: number) => void;
   samples: CapturedLeafSample[];
   retakeItems: RetakePhotoItem[];
   onAddSample: (sample: CapturedLeafSample) => void;
@@ -63,12 +66,15 @@ interface QueueItem {
 }
 
 type QueueFilter = 'all' | 'retake' | 'error' | 'done';
+type LedgerBalanceFilter = 'all' | 'needed' | 'complete';
 
 export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   scope,
   onScopeChange,
   mode,
   onModeChange,
+  targetPerClass,
+  onTargetPerClassChange,
   samples,
   retakeItems,
   onAddSample,
@@ -99,12 +105,13 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [queueDisplayLimit, setQueueDisplayLimit] = useState(40);
   const [retakeDisplayLimit, setRetakeDisplayLimit] = useState(12);
+  const [batchStartedAt, setBatchStartedAt] = useState<number | null>(null);
   const [isBatchPaused, setIsBatchPaused] = useState(false);
   const [replacingRetakeId, setReplacingRetakeId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [ledgerSearch, setLedgerSearch] = useState('');
-  const [showNonZeroOnly, setShowNonZeroOnly] = useState(false);
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerBalanceFilter>('all');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -195,29 +202,17 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     }
   };
 
-  const classifyAndRecord = useCallback(
-    async (
+  const recordPayloadOutcome = useCallback(
+    (
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      payload: any,
       dataUrl: string,
       filename: string,
-      source: 'camera' | 'upload'
-    ): Promise<
+      source: 'camera' | 'upload',
+      showToast: boolean
+    ):
       | { outcome: 'sorted'; sample: CapturedLeafSample }
-      | { outcome: 'retake'; retakeItem: RetakePhotoItem }
-    > => {
-      const res = await fetch('/api/classify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageDataUrl: dataUrl,
-          scope,
-          mode,
-        }),
-      });
-      const payload = await res.json();
-      if (!res.ok) {
-        throw new Error(payload.error || `Classification failed (HTTP ${res.status})`);
-      }
-
+      | { outcome: 'retake'; retakeItem: RetakePhotoItem } => {
       if (payload.isPlantLeaf === false || payload.canIdentify === false) {
         const issueCode = normalizeQualityIssueCode(
           payload.qualityIssueCode || (payload.isPlantLeaf === false ? 'not_a_leaf' : 'ambiguous_symptoms')
@@ -265,23 +260,52 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
 
       onAddSample(sample);
 
-      const key = makeClassKey(sample.cropId, sample.diseaseId);
-      const prevCount = liveCounts.byClassKey[key]?.count ?? 0;
-      const cropLabel = getCropById(sample.cropId)?.label ?? sample.cropId;
-      const diseaseLabel = getDiseaseById(sample.cropId, sample.diseaseId)?.label ?? sample.diseaseId;
+      if (showToast) {
+        const key = makeClassKey(sample.cropId, sample.diseaseId);
+        const prevCount = liveCounts.byClassKey[key]?.count ?? 0;
+        const cropLabel = getCropById(sample.cropId)?.label ?? sample.cropId;
+        const diseaseLabel = getDiseaseById(sample.cropId, sample.diseaseId)?.label ?? sample.diseaseId;
 
-      setLastFlashKey(key);
-      setLastCaptureToast({
-        cropLabel,
-        diseaseLabel,
-        newCount: prevCount + 1,
-        confidence: sample.confidence,
-      });
-      setTimeout(() => setLastFlashKey((curr) => (curr === key ? null : curr)), 2200);
+        setLastFlashKey(key);
+        setLastCaptureToast({
+          cropLabel,
+          diseaseLabel,
+          newCount: prevCount + 1,
+          confidence: sample.confidence,
+        });
+        setTimeout(() => setLastFlashKey((curr) => (curr === key ? null : curr)), 2200);
+      }
 
       return { outcome: 'sorted', sample };
     },
-    [liveCounts.byClassKey, mode, onAddRetakeItem, onAddSample, scope]
+    [liveCounts.byClassKey, onAddRetakeItem, onAddSample]
+  );
+
+  const classifyAndRecord = useCallback(
+    async (
+      dataUrl: string,
+      filename: string,
+      source: 'camera' | 'upload'
+    ): Promise<
+      | { outcome: 'sorted'; sample: CapturedLeafSample }
+      | { outcome: 'retake'; retakeItem: RetakePhotoItem }
+    > => {
+      const res = await fetch('/api/classify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl: dataUrl,
+          scope,
+          mode,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(payload.error || `Classification failed (HTTP ${res.status})`);
+      }
+      return recordPayloadOutcome(payload, dataUrl, filename, source, true);
+    },
+    [mode, recordPayloadOutcome, scope]
   );
 
   const handleCameraShutter = async () => {
@@ -316,6 +340,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setClassifyError(null);
     setQueueFilter('all');
     setQueueDisplayLimit(40);
+    setBatchStartedAt(Date.now());
     setIsBatchPaused(false);
     batchControlRef.current = { paused: false, cancelled: false };
 
@@ -328,28 +353,17 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setUploadQueue(items);
     setIsClassifying(true);
 
-    // Process up to 2 photos concurrently for fast 500-1000 photo throughput,
-    // throttling briefly when upstream demand spikes occur.
-    let nextIndex = 0;
     let cooldownUntil = 0;
-    const concurrency = Math.min(2, items.length);
 
-    const runWorker = async () => {
-      while (!batchControlRef.current.cancelled) {
+    // For 1-2 photos, use /api/classify directly; for 3-2000 photos, chunk 5 images per Gemini API call
+    // across 3 parallel workers (= up to 15 photos processed simultaneously per round).
+    if (items.length <= 2) {
+      for (const item of items) {
+        if (batchControlRef.current.cancelled) break;
         while (batchControlRef.current.paused && !batchControlRef.current.cancelled) {
           await new Promise((r) => setTimeout(r, 250));
         }
         if (batchControlRef.current.cancelled) break;
-
-        const now = Date.now();
-        if (cooldownUntil > now) {
-          await new Promise((r) => setTimeout(r, cooldownUntil - now));
-        }
-
-        const idx = nextIndex++;
-        if (idx >= items.length) break;
-
-        const item = items[idx];
         const file = item.file;
         if (!file) continue;
 
@@ -381,20 +395,141 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed';
-          if (/503|429|demand|quota|rate limit/i.test(msg)) {
-            cooldownUntil = Date.now() + 1800;
-          }
           setUploadQueue((prev) =>
             prev.map((q) => (q.id === item.id ? { ...q, status: 'error', error: msg } : q))
           );
         }
-
-        // Tiny yield to keep mobile UI responsive during huge 500-1000 file batches
-        await new Promise((r) => setTimeout(r, 120));
       }
-    };
+    } else {
+      const chunkSize = mode === 'precision' ? 4 : 5;
+      const chunks: QueueItem[][] = [];
+      for (let i = 0; i < items.length; i += chunkSize) {
+        chunks.push(items.slice(i, i + chunkSize));
+      }
 
-    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      let nextChunkIdx = 0;
+      const workerCount = Math.min(3, chunks.length);
+
+      const runChunkWorker = async () => {
+        while (!batchControlRef.current.cancelled) {
+          while (batchControlRef.current.paused && !batchControlRef.current.cancelled) {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          if (batchControlRef.current.cancelled) break;
+
+          const now = Date.now();
+          if (cooldownUntil > now) {
+            await new Promise((r) => setTimeout(r, cooldownUntil - now));
+          }
+
+          const cIdx = nextChunkIdx++;
+          if (cIdx >= chunks.length) break;
+          const chunk = chunks[cIdx];
+          const chunkIds = new Set(chunk.map((c) => c.id));
+
+          setUploadQueue((prev) =>
+            prev.map((q) => (chunkIds.has(q.id) ? { ...q, status: 'processing', error: undefined } : q))
+          );
+
+          const prepared: Array<{ id: string; filename: string; dataUrl: string }> = [];
+          const prepFailures = new Map<string, string>();
+
+          for (const item of chunk) {
+            if (!item.file) continue;
+            try {
+              const dataUrl = await prepareImageFile(item.file);
+              prepared.push({ id: item.id, filename: item.filename, dataUrl });
+            } catch (err) {
+              prepFailures.set(item.id, err instanceof Error ? err.message : 'Failed to read image');
+            }
+          }
+
+          if (prepFailures.size > 0) {
+            setUploadQueue((prev) =>
+              prev.map((q) =>
+                prepFailures.has(q.id)
+                  ? { ...q, status: 'error', error: prepFailures.get(q.id) }
+                  : q
+              )
+            );
+          }
+
+          if (prepared.length === 0) continue;
+
+          try {
+            const res = await fetch('/api/classify-batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                items: prepared.map((p) => ({ id: p.id, imageDataUrl: p.dataUrl })),
+                scope,
+                mode,
+              }),
+            });
+            const payload = await res.json();
+            if (!res.ok) {
+              throw new Error(payload.error || `Batch chunk failed (HTTP ${res.status})`);
+            }
+
+            const byId = new Map<string, { dataUrl: string; filename: string }>();
+            for (const p of prepared) {
+              byId.set(p.id, { dataUrl: p.dataUrl, filename: p.filename });
+            }
+
+            const updates = new Map<string, Partial<QueueItem>>();
+            const resultsArr = Array.isArray(payload.results) ? payload.results : [];
+            for (const row of resultsArr) {
+              const meta = byId.get(String(row.id));
+              if (!meta) continue;
+              if (row.error || !row.result) {
+                updates.set(String(row.id), {
+                  status: 'error',
+                  error: String(row.error || 'Omitted in batch response'),
+                });
+                continue;
+              }
+              const outcome = recordPayloadOutcome(
+                row.result,
+                meta.dataUrl,
+                meta.filename,
+                'upload',
+                resultsArr.indexOf(row) === resultsArr.length - 1
+              );
+              if (outcome.outcome === 'retake') {
+                updates.set(String(row.id), {
+                  status: 'retake',
+                  issueCode: outcome.retakeItem.issueCode,
+                  error: outcome.retakeItem.reason,
+                  file: undefined,
+                });
+              } else {
+                updates.set(String(row.id), { status: 'done', file: undefined });
+              }
+            }
+
+            setUploadQueue((prev) =>
+              prev.map((q) => {
+                const u = updates.get(q.id);
+                return u ? { ...q, ...u } : q;
+              })
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Batch request failed';
+            if (/503|429|demand|quota|rate limit/i.test(msg)) {
+              cooldownUntil = Date.now() + 2000;
+            }
+            const prepIds = new Set(prepared.map((p) => p.id));
+            setUploadQueue((prev) =>
+              prev.map((q) => (prepIds.has(q.id) ? { ...q, status: 'error', error: msg } : q))
+            );
+          }
+
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runChunkWorker()));
+    }
 
     if (batchControlRef.current.cancelled) {
       setUploadQueue((prev) =>
@@ -530,10 +665,16 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     }
   };
 
+  const balanceSummary = useMemo(
+    () => computeClassBalanceSummary(liveCounts.byCrop, liveCounts.allEntries, targetPerClass),
+    [liveCounts.allEntries, liveCounts.byCrop, targetPerClass]
+  );
+
   const filteredEntries = useMemo(() => {
     const q = ledgerSearch.trim().toLowerCase();
     return liveCounts.allEntries.filter((entry) => {
-      if (showNonZeroOnly && entry.count === 0) return false;
+      if (ledgerFilter === 'needed' && entry.count >= targetPerClass) return false;
+      if (ledgerFilter === 'complete' && entry.count < targetPerClass) return false;
       if (!q) return true;
       return (
         entry.diseaseId.toLowerCase().includes(q) ||
@@ -542,7 +683,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         entry.cropLabel.toLowerCase().includes(q)
       );
     });
-  }, [ledgerSearch, liveCounts.allEntries, showNonZeroOnly]);
+  }, [ledgerFilter, ledgerSearch, liveCounts.allEntries, targetPerClass]);
 
   const topActiveHudClasses = useMemo(() => {
     const nonZero = liveCounts.allEntries.filter((e) => e.count > 0);
@@ -568,8 +709,17 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     const total = uploadQueue.length;
     const completed = done + retake + error;
     const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
-    return { total, completed, done, retake, error, processing, queued, pct };
-  }, [uploadQueue]);
+    let rateLabel = '';
+    if (batchStartedAt && completed >= 2 && isClassifying) {
+      const elapsedSec = Math.max(1, (Date.now() - batchStartedAt) / 1000);
+      const perSec = completed / elapsedSec;
+      const remainingSec = Math.round((total - completed) / Math.max(0.05, perSec));
+      const mins = Math.floor(remainingSec / 60);
+      const secs = remainingSec % 60;
+      rateLabel = `${perSec.toFixed(1)}/s · ~${mins > 0 ? `${mins}m ` : ''}${secs}s left`;
+    }
+    return { total, completed, done, retake, error, processing, queued, pct, rateLabel };
+  }, [batchStartedAt, isClassifying, uploadQueue]);
 
   const filteredQueueItems = useMemo(() => {
     const list =
@@ -581,10 +731,10 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
 
   return (
     <section className="mx-auto max-w-[1400px] px-4 sm:px-6 py-5 space-y-5">
-      {/* Scope & Precision Toolbar */}
+      {/* Scope, Speed & Field Target Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border border-slate-200 bg-white rounded-xl p-4">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-col gap-1 min-w-[260px] flex-1 sm:flex-initial">
+          <div className="flex flex-col gap-1 min-w-[240px] flex-1 sm:flex-initial">
             <label htmlFor="scope-select" className="text-xs font-medium text-slate-500">
               Active Dataset Scope
             </label>
@@ -615,19 +765,8 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-col gap-1 w-full sm:w-auto">
-            <span className="text-xs font-medium text-slate-500">Inference Depth</span>
+            <span className="text-xs font-medium text-slate-500">Speed vs Reasoning</span>
             <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-              <button
-                type="button"
-                onClick={() => onModeChange('precision')}
-                className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[38px] ${
-                  mode === 'precision'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                High Thinking
-              </button>
               <button
                 type="button"
                 onClick={() => onModeChange('fast')}
@@ -637,24 +776,53 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Rapid Shutter
+                Fast Field Batch
+              </button>
+              <button
+                type="button"
+                onClick={() => onModeChange('precision')}
+                className={`px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 min-h-[38px] ${
+                  mode === 'precision'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Deep Precision
               </button>
             </div>
           </div>
+
+          <div className="flex flex-col gap-1 w-full sm:w-auto">
+            <label htmlFor="target-per-class-select" className="text-xs font-medium text-slate-500">
+              Target / Class
+            </label>
+            <select
+              id="target-per-class-select"
+              value={targetPerClass}
+              onChange={(e) => onTargetPerClassChange(Number(e.target.value))}
+              className="h-11 rounded-lg border border-slate-300 bg-white px-3 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700"
+            >
+              <option value={25}>25 / class</option>
+              <option value={50}>50 / class</option>
+              <option value={100}>100 / class</option>
+              <option value={200}>200 / class</option>
+              <option value={500}>500 / class</option>
+            </select>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-5 text-sm">
-          <div className="flex items-center gap-4 text-xs text-slate-600">
-            <span>
-              Scope: <strong className="font-mono text-slate-900">{scopeSummary.cropCount}</strong> crop{scopeSummary.cropCount > 1 ? 's' : ''}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              Classes: <strong className="font-mono text-slate-900">{scopeSummary.classCount}</strong>
-            </span>
-            <span aria-hidden="true">·</span>
+        <div className="flex flex-wrap items-center gap-4 text-sm">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
             <span>
               Collected: <strong className="font-mono text-emerald-800" data-testid="total-scoped-count">{liveCounts.totalSamples}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Classes Full: <strong className="font-mono text-slate-900" data-testid="classes-full-count">{balanceSummary.completedClasses}/{scopeSummary.classCount}</strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Still Need: <strong className="font-mono text-amber-700">{balanceSummary.totalNeededRemaining}</strong>
             </span>
           </div>
           <PWAInstallButton />
@@ -752,14 +920,19 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                       Session: {liveCounts.totalSamples}
                     </div>
                   </div>
-                  {/* Live per-class counts visible right on camera screen */}
+                  {/* Live per-class counts & target quotas visible right on camera screen */}
                   <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-200">
-                    {topActiveHudClasses.map((entry) => (
-                      <div key={entry.key} className="flex items-center justify-between gap-1 truncate">
-                        <span className="truncate opacity-90">{entry.diseaseId}</span>
-                        <span className="font-semibold text-emerald-300">{entry.count}</span>
-                      </div>
-                    ))}
+                    {topActiveHudClasses.map((entry) => {
+                      const isDone = entry.count >= targetPerClass;
+                      return (
+                        <div key={entry.key} className="flex items-center justify-between gap-1 truncate">
+                          <span className="truncate opacity-90">{entry.diseaseId}</span>
+                          <span className={`font-semibold shrink-0 ${isDone ? 'text-amber-300' : 'text-emerald-300'}`}>
+                            {entry.count}/{targetPerClass}{isDone ? ' ✓' : ''}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -767,9 +940,13 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                 {lastCaptureToast && (
                   <div
                     role="status"
-                    className="relative z-10 pointer-events-none mx-3 rounded-lg bg-emerald-950/90 border border-emerald-500/40 px-3.5 py-2.5 text-white shadow-md"
+                    className={`relative z-10 pointer-events-none mx-3 rounded-lg px-3.5 py-2.5 text-white shadow-md border ${
+                      lastCaptureToast.newCount >= targetPerClass
+                        ? 'bg-amber-950/90 border-amber-400/50'
+                        : 'bg-emerald-950/90 border-emerald-500/40'
+                    }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <Check className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
                         <span className="text-xs font-semibold truncate">
@@ -777,7 +954,8 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                         </span>
                       </div>
                       <span className="font-mono text-xs text-emerald-300 shrink-0">
-                        +1 (Total: {lastCaptureToast.newCount}) · {lastCaptureToast.confidence}%
+                        {lastCaptureToast.newCount}/{targetPerClass}
+                        {lastCaptureToast.newCount >= targetPerClass ? ' ENOUGH ✓ (Move to next)' : ` · ${lastCaptureToast.confidence}%`}
                       </span>
                     </div>
                   </div>
@@ -917,7 +1095,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                   Upload Single or Batch Leaf Photos
                 </h2>
                 <p className="mt-1 text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-                  Select up to 500–1,000+ leaf photos from your gallery or folder. Clear leaves are counted and sorted live; blurred, sun-glared, or unclear photos are shown separately for retake without guessing.
+                  Select 500–2,000+ leaf photos. Multi-image batching classifies 5 photos per request for rapid sorting, while blurred, sun-glared, or unclear shots go to Needs Retake without guessing.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                   <button
@@ -939,6 +1117,11 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="font-semibold text-slate-900">
                         Batch Progress: <span className="font-mono">{queueStats.completed} / {queueStats.total}</span> ({queueStats.pct}%)
+                        {queueStats.rateLabel && (
+                          <span className="ml-2 font-mono text-[11px] font-normal text-slate-500">
+                            ({queueStats.rateLabel})
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                         <span className="text-emerald-800">Sorted {queueStats.done}</span>
@@ -1317,26 +1500,56 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           )}
         </div>
 
-        {/* Right 5 Cols: Real-Time Class Counter Ledger */}
+        {/* Right 5 Cols: Real-Time Field Quota & Class Counter Ledger */}
         <div className="lg:col-span-5 border border-slate-200 bg-white rounded-xl overflow-hidden flex flex-col">
-          <div className="border-b border-slate-200 px-4 py-3.5 flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900">Real-Time Class Counts</h2>
-              <p className="text-xs text-slate-500">
-                {liveCounts.activeClassCount} of {liveCounts.allEntries.length} classes populated
-              </p>
+          <div className="border-b border-slate-200 px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">Field Collection Balance</h2>
+                <p className="text-xs text-slate-500">
+                  {balanceSummary.completedClasses} of {liveCounts.allEntries.length} classes reached {targetPerClass} photos
+                </p>
+              </div>
+              <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px]">
+                {(['all', 'needed', 'complete'] as LedgerBalanceFilter[]).map((modeKey) => (
+                  <button
+                    key={modeKey}
+                    type="button"
+                    onClick={() => setLedgerFilter(modeKey)}
+                    className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                      ledgerFilter === modeKey
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {modeKey === 'all' ? 'All' : modeKey === 'needed' ? 'Need More' : 'Enough ✓'}
+                  </button>
+                ))}
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowNonZeroOnly((v) => !v)}
-              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                showNonZeroOnly
-                  ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
-                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {showNonZeroOnly ? 'Populated Only' : 'Show All Classes'}
-            </button>
+
+            {/* Multi-Crop / Variety Balance Strip when inspecting all crops */}
+            {balanceSummary.cropBalances.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {balanceSummary.cropBalances.map((cb) => (
+                  <button
+                    key={cb.cropId}
+                    type="button"
+                    onClick={() => setLedgerSearch((prev) => (prev === cb.cropId ? '' : cb.cropId))}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      ledgerSearch.toLowerCase() === cb.cropId
+                        ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                        : cb.isComplete
+                        ? 'border-emerald-200 bg-emerald-50/50 text-emerald-800'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {cb.cropLabel}: <span className="font-mono">{cb.completedClasses}/{cb.totalClasses}</span>
+                    {cb.isComplete ? ' ✓' : ''}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="px-4 py-2.5 border-b border-slate-100 bg-slate-50/60">
@@ -1361,14 +1574,17 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
             ) : (
               filteredEntries.map((entry: ClassCountEntry) => {
                 const isFlashing = lastFlashKey === entry.key;
+                const isComplete = entry.count >= targetPerClass;
+                const remaining = Math.max(0, targetPerClass - entry.count);
+                const pct = Math.min(100, Math.round((entry.count / Math.max(1, targetPerClass)) * 100));
                 return (
                   <div
                     key={entry.key}
                     className={`flex items-center justify-between gap-3 px-4 py-2.5 transition-colors ${
-                      isFlashing ? 'bg-emerald-50' : 'hover:bg-slate-50'
+                      isFlashing ? 'bg-emerald-50' : isComplete ? 'bg-emerald-50/30 hover:bg-emerald-50/50' : 'hover:bg-slate-50'
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-semibold text-slate-900 truncate">
                           {entry.diseaseLabel}
@@ -1378,19 +1594,31 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                           {entry.cropLabel}
                         </span>
                       </div>
-                      <div className="font-mono text-[11px] text-slate-500 truncate">
-                        {entry.cropId}/{entry.diseaseId}
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 flex-1 max-w-[140px] rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${isComplete ? 'bg-emerald-700' : 'bg-amber-500'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] text-slate-500 truncate">
+                          {isComplete ? 'Enough ✓' : `Need ${remaining}`}
+                        </span>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       <span
                         data-testid={`count-${entry.cropId}-${entry.diseaseId}`}
-                        className={`font-mono text-sm font-bold min-w-[2.25rem] text-right ${
-                          entry.count > 0 ? 'text-emerald-800' : 'text-slate-400'
+                        className={`font-mono text-xs font-bold text-right ${
+                          isComplete
+                            ? 'text-emerald-800'
+                            : entry.count > 0
+                            ? 'text-slate-900'
+                            : 'text-slate-400'
                         }`}
                       >
-                        {entry.count}
+                        {entry.count}/{targetPerClass}
                       </span>
                       <button
                         type="button"

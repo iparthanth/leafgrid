@@ -1,4 +1,4 @@
-export async function prepareImageFile(file: File, maxDim = 1024, quality = 0.82): Promise<string> {
+export async function prepareImageFile(file: File, maxDim = 768, quality = 0.78): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {

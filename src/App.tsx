@@ -26,6 +26,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('capture');
   const [scope, setScope] = useState<string>(() => loadSettings().scope);
   const [mode, setMode] = useState<'precision' | 'fast'>(() => loadSettings().mode);
+  const [targetPerClass, setTargetPerClass] = useState<number>(() => loadSettings().targetPerClass);
   const [samples, setSamples] = useState<CapturedLeafSample[]>([]);
   const [retakeItems, setRetakeItems] = useState<RetakePhotoItem[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<{ cropId: string; diseaseId: string } | null>(null);
@@ -40,13 +41,19 @@ export default function App() {
 
   const handleScopeChange = useCallback((nextScope: string) => {
     setScope(nextScope);
-    saveSettings({ scope: nextScope, mode });
-  }, [mode]);
+    saveSettings({ scope: nextScope, mode, targetPerClass });
+  }, [mode, targetPerClass]);
 
   const handleModeChange = useCallback((nextMode: 'precision' | 'fast') => {
     setMode(nextMode);
-    saveSettings({ scope, mode: nextMode });
-  }, [scope]);
+    saveSettings({ scope, mode: nextMode, targetPerClass });
+  }, [scope, targetPerClass]);
+
+  const handleTargetPerClassChange = useCallback((nextTarget: number) => {
+    const safeTarget = Math.max(1, Math.min(5000, Math.round(nextTarget) || 50));
+    setTargetPerClass(safeTarget);
+    saveSettings({ scope, mode, targetPerClass: safeTarget });
+  }, [mode, scope]);
 
   const handleAddSample = useCallback((sample: CapturedLeafSample) => {
     setSamples((prev) => [sample, ...prev]);
@@ -200,6 +207,8 @@ export default function App() {
             onScopeChange={handleScopeChange}
             mode={mode}
             onModeChange={handleModeChange}
+            targetPerClass={targetPerClass}
+            onTargetPerClassChange={handleTargetPerClassChange}
             samples={samples}
             retakeItems={retakeItems}
             onAddSample={handleAddSample}

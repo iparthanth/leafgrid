@@ -244,6 +244,80 @@ export function computeLiveClassCounts(
   };
 }
 
+export interface CropBalanceStatus {
+  cropId: string;
+  cropLabel: string;
+  totalCount: number;
+  targetTotal: number;
+  completedClasses: number;
+  totalClasses: number;
+  isComplete: boolean;
+}
+
+export interface ClassBalanceSummary {
+  targetPerClass: number;
+  completedClasses: number;
+  inProgressClasses: number;
+  emptyClasses: number;
+  totalNeededRemaining: number;
+  overallTargetTotal: number;
+  cropBalances: CropBalanceStatus[];
+  priorityClasses: ClassCountEntry[];
+}
+
+export function computeClassBalanceSummary(
+  byCrop: CropCountSummary[],
+  allEntries: ClassCountEntry[],
+  targetPerClass: number
+): ClassBalanceSummary {
+  const safeTarget = Math.max(1, Math.round(targetPerClass) || 50);
+  let completedClasses = 0;
+  let inProgressClasses = 0;
+  let emptyClasses = 0;
+  let totalNeededRemaining = 0;
+
+  for (const entry of allEntries) {
+    if (entry.count >= safeTarget) {
+      completedClasses++;
+    } else {
+      totalNeededRemaining += safeTarget - entry.count;
+      if (entry.count > 0) inProgressClasses++;
+      else emptyClasses++;
+    }
+  }
+
+  const cropBalances: CropBalanceStatus[] = byCrop.map((crop) => {
+    const completed = crop.classes.filter((c) => c.count >= safeTarget).length;
+    const totalClasses = crop.classes.length;
+    const targetTotal = totalClasses * safeTarget;
+    return {
+      cropId: crop.cropId,
+      cropLabel: crop.cropLabel,
+      totalCount: crop.totalCount,
+      targetTotal,
+      completedClasses: completed,
+      totalClasses,
+      isComplete: totalClasses > 0 && completed === totalClasses,
+    };
+  });
+
+  // Prioritize classes that still need photos (lowest count first, or partially started)
+  const priorityClasses = allEntries
+    .filter((e) => e.count < safeTarget)
+    .sort((a, b) => a.count - b.count);
+
+  return {
+    targetPerClass: safeTarget,
+    completedClasses,
+    inProgressClasses,
+    emptyClasses,
+    totalNeededRemaining,
+    overallTargetTotal: allEntries.length * safeTarget,
+    cropBalances,
+    priorityClasses,
+  };
+}
+
 export function reassignSampleClass(
   samples: CapturedLeafSample[],
   sampleId: string,
