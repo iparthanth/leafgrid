@@ -307,3 +307,56 @@ export function computeComparisonSummary(rows: BenchmarkComparisonRow[]): {
     hierarchicalWins: wins,
   };
 }
+
+export function parseUpstreamApiError(err: unknown): {
+  status: number;
+  message: string;
+  retryable: boolean;
+} {
+  const raw = err instanceof Error ? err.message : String(err || 'Request failed.');
+  let status = 500;
+  let message = raw;
+
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      const inner = parsed?.error ?? parsed;
+      if (typeof inner?.code === 'number') {
+        status = inner.code;
+      }
+      if (typeof inner?.message === 'string' && inner.message.trim()) {
+        message = inner.message.trim();
+      }
+    } catch {
+      // Keep raw error text
+    }
+  }
+
+  if (status === 500) {
+    if (/\b503\b|UNAVAILABLE|high demand|overloaded/i.test(raw)) status = 503;
+    else if (/\b429\b|RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw)) status = 429;
+    else if (/\b502\b|\b504\b|ETIMEDOUT|timeout/i.test(raw)) status = 504;
+    else if (/\b403\b|PERMISSION_DENIED/i.test(raw)) status = 403;
+    else if (/\b400\b|API_KEY_INVALID|INVALID_ARGUMENT/i.test(raw)) status = 400;
+  }
+
+  const retryable = status === 503 || status === 429 || status === 502 || status === 504;
+
+  let friendlyMessage = message;
+  if (status === 503) {
+    friendlyMessage =
+      'AI model is temporarily experiencing high demand (503). Automatic retries and backup capacity were busy—please wait a few seconds and tap Retry.';
+  } else if (status === 429) {
+    friendlyMessage =
+      'API rate limit or quota reached (429). Wait a few seconds, or switch to Rapid Shutter mode and retry.';
+  } else if (status === 403 || status === 400) {
+    if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
+      friendlyMessage =
+        'Gemini API key was rejected (check GEMINI_API_KEY in Settings > Secrets or Render Environment).';
+    }
+  }
+
+  return { status, message: friendlyMessage, retryable };
+}
+

@@ -6,7 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getCropsForScope, getCropById, getDiseaseById } from './src/data/taxonomy';
-import { validateTaxonomyIds } from './src/utils/datasetLogic';
+import { parseUpstreamApiError, validateTaxonomyIds } from './src/utils/datasetLogic';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,6 +27,44 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+const RESILIENT_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+
+class UpstreamAiError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+async function generateWithResilience(
+  ai: GoogleGenAI,
+  buildParams: (model: string) => Parameters<GoogleGenAI['models']['generateContent']>[0]
+) {
+  const retryDelaysMs = [800, 1800];
+  let lastParsed = { status: 500, message: 'AI request failed.', retryable: false };
+
+  for (const model of RESILIENT_MODELS) {
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        return await ai.models.generateContent(buildParams(model));
+      } catch (err) {
+        const parsed = parseUpstreamApiError(err);
+        lastParsed = parsed;
+        if (!parsed.retryable) {
+          throw new UpstreamAiError(parsed.message, parsed.status);
+        }
+        if (attempt < retryDelaysMs.length) {
+          const jitter = Math.floor(Math.random() * 250);
+          await new Promise((r) => setTimeout(r, retryDelaysMs[attempt] + jitter));
+        }
+      }
+    }
+  }
+
+  throw new UpstreamAiError(lastParsed.message, lastParsed.status);
 }
 
 function isSafePublicUrl(rawUrl: string): boolean {
@@ -264,8 +302,8 @@ async function classifyHierarchical2Pass(
     ? `Verify this is a real plant leaf and inspect its morphology against locked crop ${lockedCrop.label} (${lockedCrop.id}).`
     : `Verify this is a real plant leaf, identify its exact botanical crop species, and rule out look-alikes.`;
 
-  const p1Res = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const p1Res = await generateWithResilience(ai, (model) => ({
+    model,
     contents: { parts: [imagePart, { text: pass1UserMsg }] },
     config: {
       systemInstruction: pass1Prompt,
@@ -273,7 +311,7 @@ async function classifyHierarchical2Pass(
       responseSchema: pass1SpeciesSchema,
       thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
     },
-  });
+  }));
 
   const p1 = JSON.parse((p1Res.text ?? '{}').trim());
   const isPlantLeaf = p1.isPlantLeaf !== false;
@@ -315,8 +353,8 @@ async function classifyHierarchical2Pass(
     p1.morphologicalFeatures || ''
   )}). Diagnose the exact disease_id from the allowed list for ${candidateCropIds.join(' or ')}.`;
 
-  const p2Res = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const p2Res = await generateWithResilience(ai, (model) => ({
+    model,
     contents: { parts: [imagePart, { text: pass2UserMsg }] },
     config: {
       systemInstruction: pass2Prompt,
@@ -324,7 +362,7 @@ async function classifyHierarchical2Pass(
       responseSchema: pass2PathologySchema,
       thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
     },
-  });
+  }));
 
   const p2 = JSON.parse((p2Res.text ?? '{}').trim());
   const targetCropInput = lockedCrop ? lockedCrop.id : String(p2.cropId || resolvedPrimary);
@@ -377,8 +415,8 @@ async function classifySinglePassBaseline(
   const lockedCrop = scope.startsWith('crop:') ? scopedCrops[0] : scope === 'rice_9' ? scopedCrops[0] : null;
   const imagePart = { inlineData: { mimeType: mimeType || 'image/jpeg', data: base64Data } };
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateWithResilience(ai, (model) => ({
+    model,
     contents: {
       parts: [
         imagePart,
@@ -395,7 +433,7 @@ async function classifySinglePassBaseline(
       responseSchema: singlePassSchema,
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     },
-  });
+  }));
 
   const parsed = JSON.parse((response.text ?? '{}').trim());
   const isPlantLeaf = parsed.isPlantLeaf !== false;
@@ -492,9 +530,11 @@ async function startServer() {
           : await classifyHierarchical2Pass(base64, mimeType, String(scope));
       return res.json(result);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Classification failed';
-      console.error('[api/classify] error:', message);
-      return res.status(500).json({ error: message });
+      const parsed = err instanceof UpstreamAiError
+        ? { status: err.statusCode, message: err.message }
+        : parseUpstreamApiError(err);
+      console.error('[api/classify] error:', parsed.message);
+      return res.status(parsed.status).json({ error: parsed.message });
     }
   });
 
@@ -511,9 +551,11 @@ async function startServer() {
         previewDataUrl: `data:${mimeType};base64,${base64}`,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'URL benchmark failed';
-      console.error('[api/benchmark-url] error:', message);
-      return res.status(500).json({ error: message });
+      const parsed = err instanceof UpstreamAiError
+        ? { status: err.statusCode, message: err.message }
+        : parseUpstreamApiError(err);
+      console.error('[api/benchmark-url] error:', parsed.message);
+      return res.status(parsed.status).json({ error: parsed.message });
     }
   });
 
@@ -527,9 +569,11 @@ async function startServer() {
       ]);
       return res.json({ hierarchical, baseline });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Comparison failed';
-      console.error('[api/compare-url] error:', message);
-      return res.status(500).json({ error: message });
+      const parsed = err instanceof UpstreamAiError
+        ? { status: err.statusCode, message: err.message }
+        : parseUpstreamApiError(err);
+      console.error('[api/compare-url] error:', parsed.message);
+      return res.status(parsed.status).json({ error: parsed.message });
     }
   });
 
@@ -644,13 +688,13 @@ async function startServer() {
 2. Common published leaf datasets or extension guides covering this class.
 3. Field collection tips (lighting, leaf angle, adaxial vs abaxial side) for training high-accuracy CV models.`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithResilience(ai, (model) => ({
+        model,
         contents: prompt,
         config: {
           tools: [{ googleSearch: {} }],
         },
-      });
+      }));
 
       const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
       const sources = chunks
@@ -662,9 +706,11 @@ async function startServer() {
         sources,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Research lookup failed';
-      console.error('[api/research-disease] error:', message);
-      return res.status(500).json({ error: message });
+      const parsed = err instanceof UpstreamAiError
+        ? { status: err.statusCode, message: err.message }
+        : parseUpstreamApiError(err);
+      console.error('[api/research-disease] error:', parsed.message);
+      return res.status(parsed.status).json({ error: parsed.message });
     }
   });
 

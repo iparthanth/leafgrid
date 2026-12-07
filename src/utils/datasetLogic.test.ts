@@ -118,7 +118,7 @@ test('computeBenchmarkMetrics computes crop and exact match percentages', () => 
 
 import { VERIFIED_WEB_BENCHMARK_CORPUS } from '../data/webBenchmarkCorpus';
 import { getDiseaseById } from '../data/taxonomy';
-import { computeComparisonSummary, isSampleNeedsReview } from './datasetLogic';
+import { computeComparisonSummary, isSampleNeedsReview, parseUpstreamApiError } from './datasetLogic';
 
 test('VERIFIED_WEB_BENCHMARK_CORPUS entries map to valid taxonomy crops and classes', () => {
   assert.ok(VERIFIED_WEB_BENCHMARK_CORPUS.length >= 15);
@@ -179,4 +179,24 @@ test('computeComparisonSummary compares hierarchical 2-pass vs baseline single-p
   assert.equal(summary.baselineCropPct, 50);
   assert.equal(summary.baselineExactPct, 50);
   assert.equal(summary.hierarchicalWins, 1);
+});
+
+test('parseUpstreamApiError unwraps Gemini 503/429 JSON error payloads cleanly', () => {
+  const err503 = parseUpstreamApiError(
+    new Error(
+      '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'
+    )
+  );
+  assert.equal(err503.status, 503);
+  assert.equal(err503.retryable, true);
+  assert.ok(!err503.message.startsWith('{'));
+
+  const err429 = parseUpstreamApiError(new Error('RESOURCE_EXHAUSTED 429 quota exceeded'));
+  assert.equal(err429.status, 429);
+  assert.equal(err429.retryable, true);
+
+  const errGeneric = parseUpstreamApiError(new Error('Invalid image payload.'));
+  assert.equal(errGeneric.status, 500);
+  assert.equal(errGeneric.retryable, false);
+  assert.equal(errGeneric.message, 'Invalid image payload.');
 });

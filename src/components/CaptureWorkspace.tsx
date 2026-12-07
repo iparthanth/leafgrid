@@ -44,6 +44,7 @@ interface QueueItem {
   filename: string;
   status: 'queued' | 'processing' | 'done' | 'error';
   error?: string;
+  file?: File;
 }
 
 export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
@@ -257,21 +258,25 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       id: `${Date.now()}_${idx}`,
       filename: f.name,
       status: 'queued',
+      file: f,
     }));
     setUploadQueue(items);
     setIsClassifying(true);
 
     for (let i = 0; i < fileList.length; i++) {
+      if (i > 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
       const file = fileList[i];
       const qId = items[i].id;
       setUploadQueue((prev) =>
-        prev.map((q) => (q.id === qId ? { ...q, status: 'processing' } : q))
+        prev.map((q) => (q.id === qId ? { ...q, status: 'processing', error: undefined } : q))
       );
       try {
         const dataUrl = await prepareImageFile(file);
         await classifyAndRecord(dataUrl, file.name, 'upload');
         setUploadQueue((prev) =>
-          prev.map((q) => (q.id === qId ? { ...q, status: 'done' } : q))
+          prev.map((q) => (q.id === qId ? { ...q, status: 'done', file: undefined } : q))
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed';
@@ -282,6 +287,15 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       }
     }
     setIsClassifying(false);
+  };
+
+  const handleRetryFailed = async () => {
+    const failedFiles = uploadQueue
+      .filter((item) => item.status === 'error' && item.file)
+      .map((item) => item.file as File);
+    if (failedFiles.length > 0 && !isClassifying) {
+      await processFilesBatch(failedFiles);
+    }
   };
 
   const handleUrlClassify = async (e: React.FormEvent) => {
@@ -722,31 +736,42 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
               </div>
 
               {uploadQueue.length > 0 && (
-                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-60 overflow-y-auto">
-                  {uploadQueue.map((item) => (
-                    <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-                      <span className="truncate font-mono text-slate-700">{item.filename}</span>
-                      <span
-                        className={`font-medium shrink-0 ${
-                          item.status === 'done'
-                            ? 'text-emerald-700'
-                            : item.status === 'error'
-                            ? 'text-rose-700'
+                <div className="space-y-2">
+                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                    {uploadQueue.map((item) => (
+                      <div key={item.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-3 px-3 py-2 text-xs">
+                        <span className="truncate font-mono text-slate-700 min-w-0">{item.filename}</span>
+                        <span
+                          className={`font-medium break-words ${
+                            item.status === 'done'
+                              ? 'text-emerald-700 shrink-0'
+                              : item.status === 'error'
+                              ? 'text-rose-700 min-w-0'
+                              : item.status === 'processing'
+                              ? 'text-amber-700 shrink-0'
+                              : 'text-slate-500 shrink-0'
+                          }`}
+                        >
+                          {item.status === 'done'
+                            ? 'Sorted'
                             : item.status === 'processing'
-                            ? 'text-amber-700'
-                            : 'text-slate-500'
-                        }`}
-                      >
-                        {item.status === 'done'
-                          ? 'Sorted'
-                          : item.status === 'processing'
-                          ? 'Analyzing…'
-                          : item.status === 'error'
-                          ? `Error: ${item.error}`
-                          : 'Queued'}
-                      </span>
-                    </div>
-                  ))}
+                            ? 'Analyzing…'
+                            : item.status === 'error'
+                            ? `Error: ${item.error}`
+                            : 'Queued'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {uploadQueue.some((q) => q.status === 'error' && q.file) && !isClassifying && (
+                    <button
+                      type="button"
+                      onClick={handleRetryFailed}
+                      className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[38px]"
+                    >
+                      Retry Failed Images
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -795,7 +820,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           )}
 
           {classifyError && (
-            <div role="alert" className="mx-4 mb-4 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+            <div role="alert" className="mx-4 mb-4 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 break-words">
               {classifyError}
             </div>
           )}
