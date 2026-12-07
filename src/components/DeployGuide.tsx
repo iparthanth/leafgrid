@@ -71,12 +71,14 @@ export const DeployGuide: React.FC = () => {
     name: leafgrid
     runtime: node
     plan: starter
-    buildCommand: npm install && npm run build
+    buildCommand: NODE_ENV=development npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: 22.14.0
       - key: GEMINI_API_KEY
         sync: false`}
         </pre>
