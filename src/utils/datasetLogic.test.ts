@@ -248,12 +248,23 @@ test('evaluateClassificationGate rejects blurry, sun-glared, low-confidence, or 
     isPlantLeaf: true,
     canIdentify: true,
     qualityIssueCode: 'none',
-    speciesConfidence: 93,
+    speciesConfidence: 70,
     diseaseConfidence: 89,
     matched: true,
   });
   assert.equal(clearLeaf.accepted, true);
   assert.equal(clearLeaf.issueCode, 'none');
+
+  const tooUncertainSpecies = evaluateClassificationGate({
+    isPlantLeaf: true,
+    canIdentify: true,
+    qualityIssueCode: 'none',
+    speciesConfidence: 64,
+    diseaseConfidence: 90,
+    matched: true,
+  });
+  assert.equal(tooUncertainSpecies.accepted, false);
+  assert.equal(tooUncertainSpecies.issueCode, 'low_confidence');
 });
 
 test('computeClassBalanceSummary tracks completed vs remaining classes and crop varieties', () => {

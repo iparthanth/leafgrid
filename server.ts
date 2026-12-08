@@ -51,9 +51,26 @@ class UpstreamAiError extends Error {
 
 const modelCooldownUntil: Record<string, number> = {};
 
+async function generateWithTimeout<T>(promise: Promise<T>, timeoutMs = 22000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Upstream AI request timed out after ${timeoutMs}ms (504)`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function generateWithResilience(
   ai: GoogleGenAI,
-  buildParams: (model: string) => Parameters<GoogleGenAI['models']['generateContent']>[0]
+  buildParams: (model: string) => Parameters<GoogleGenAI['models']['generateContent']>[0],
+  perCallTimeoutMs = 22000
 ) {
   let lastParsed = { status: 500, message: 'AI request failed.', retryable: false };
 
@@ -69,16 +86,28 @@ async function generateWithResilience(
     for (const model of orderedModels) {
       const waitMs = (modelCooldownUntil[model] || 0) - Date.now();
       if (waitMs > 0) {
-        if (pass === 0 && orderedModels.some((m) => (modelCooldownUntil[m] || 0) <= Date.now())) {
+        if (orderedModels.some((m) => (modelCooldownUntil[m] || 0) <= Date.now())) {
           continue; // Try an available fallback model immediately
         }
-        await new Promise((r) => setTimeout(r, Math.min(waitMs, 6000)));
+        if (waitMs > 60000) {
+          // Daily quota exhausted on this model — do not stall 9 seconds per request
+          lastParsed = {
+            status: 429,
+            message: 'Daily Gemini API quota exhausted for today (429). Attach a billed GEMINI_API_KEY or wait for quota reset.',
+            retryable: true,
+          };
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 2000)));
       }
 
       const attempts = model === RESILIENT_MODELS[0] ? 1 : 2;
       for (let attempt = 0; attempt < attempts; attempt++) {
         try {
-          return await ai.models.generateContent(buildParams(model));
+          return await generateWithTimeout(
+            ai.models.generateContent(buildParams(model)),
+            perCallTimeoutMs
+          );
         } catch (err) {
           const parsed = parseUpstreamApiError(err);
           lastParsed = parsed;
@@ -92,15 +121,19 @@ async function generateWithResilience(
             modelCooldownUntil[model] = Date.now() + (isDailyQuota ? 300000 : 45000);
             break; // Immediately switch to fallback model rather than sleeping on a rate-limited model
           }
+          if (parsed.status === 503 || parsed.status === 504) {
+            modelCooldownUntil[model] = Date.now() + 15000;
+            break; // Immediately try fallback model on busy/timeout
+          }
           if (attempt + 1 < attempts) {
-            await new Promise((r) => setTimeout(r, 900 + Math.floor(Math.random() * 250)));
+            await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 250)));
           }
         }
       }
     }
 
     if (pass === 0) {
-      await new Promise((r) => setTimeout(r, 2500 + Math.floor(Math.random() * 400)));
+      await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 300)));
     }
   }
 
@@ -161,14 +194,44 @@ Check the whole photo for defects that cause journal reviewers to reject dataset
 - "low_resolution": Noticeable pixelation, heavy JPEG blocking, or tiny cropped scale.
 - "blur_or_glare": Mild focus softness or specular sun highlights on part of the blade even if still classifiable.`;
 
-const FOREGROUND_LOCK_GUIDE = `PRIMARY FOREGROUND SUBJECT LOCK (CRITICAL):
-Field photos often contain ONE closest, centered foreground leaf (the photographer's intended subject) in front of other canopy leaves (sometimes bright yellow/diseased background leaves!), weeds/grass, soil, or fruits.
-1. FIRST output "subjectBox" bounding ONLY that single closest, centered foreground leaf blade (normalized 0-1000 ymin, xmin, ymax, xmax).
-2. State in "backgroundIgnored" any peripheral leaves, yellow corner leaves, weeds, stems, hands/feet, or watermarks deliberately ignored outside subjectBox.
-3. CHECK SHARPNESS & EXPOSURE STRICTLY INSIDE subjectBox (compare against background!): Even if background grass, rice panicles, soil, or trellis leaves are razor-sharp, if the primary foreground leaf blade inside subjectBox has soft/fuzzy/misfocused edges or motion blur (shallow focus missed the front leaf), you MUST reject it (canIdentify=false / diagnosisCertain=false, qualityIssueCode="motion_blur"). NEVER classify a blurry foreground leaf!
-4. FRUIT / NON-LEAF CENTERED CHECK: If the main sharp centered object in the foreground is a hanging fruit/gourd, bamboo trellis, stem, or landscape horizon rather than a close-up leaf lamina, set isPlantLeaf=false & qualityIssueCode="not_a_leaf" (or "too_far_low_detail").
-5. Base your botanical disease diagnosis STRICTLY on tissue INSIDE subjectBox (never let a yellowed/spotted background leaf contaminate a foreground leaf or vice versa), while checking the leaf's petiole attachment/base just outside fingers if needed to verify palmate vs simple attachment.
-6. PALMATE OKRA vs SERRATED JUTE: When a serrated elongated blade is held upright by fingers, check below/around the holding fingers: if the petiole base splits into multiple radiating palmate lobes/ribs (especially reddish palmate ribs), it is OKRA — never confuse a single held okra lobe with unlobed Jute.`;
+const FOREGROUND_LOCK_GUIDE = `FOREGROUND TARGETING & QUALITY RULES:
+1. If the photo shows one closest centered foreground leaf blade in front of cluttered canopy/weeds, diagnose ONLY that primary foreground leaf and state peripheral foliage ignored in backgroundIgnored. If the photo displays a clean specimen group or cluster of leaves from the SAME crop plant (e.g. multiple leaves on a vine/stem or rice tillers), evaluate the whole focal crop cluster for species anatomy rather than narrowing to one ambiguous partial fragment.
+2. CHECK SHARPNESS & EXPOSURE ON THE FOCAL LEAF: If the focal leaf blade has severe motion blur / out-of-focus softness (even if background grass is sharp) or blown-out sunlight glare hiding veins and lesion texture, set canIdentify=false / diagnosisCertain=false.
+3. NON-LEAF / FRUIT CHECK: If the centered subject is purely hanging fruits, gourds, stems, or soil without a leaf lamina to diagnose, set isPlantLeaf=false & qualityIssueCode="not_a_leaf".
+4. PALMATE OKRA vs SERRATED JUTE: When an elongated serrated blade is held upright by fingers, check near the petiole base: if radiating palmate lobes/ribs appear, classify as okra (not jute).`;
+
+const SPECIES_DISAMBIGUATION_RULES = `BOTANICAL LOOK-ALIKE DISAMBIGUATION RULES (CRITICAL):
+- CUCURBITS (inspect trichomes/hairs, margin teeth, and sinus depth closely):
+  * bottle_gourd (Lagenaria siceraria): VERY soft, plush, fine velvety-pubescent hairs (never rough/prickly), rounded heart/kidney outline (cordate-orbicular) with smooth-to-faintly-wavy sub-entire margins. NEVER confuse rounded cordate bottle gourd leaves with narrow serrated jute leaves!
+  * pumpkin (Cucurbita maxima/moschata): COARSE, stiff, bristly/prickly hairs along stems, petioles, and veins; broad thicker angular-to-moderately-lobed blade with toothed denticulate margins and distinct pale/silvery vein-fork patches.
+  * bitter_gourd (Momordica charantia): thin leaf deeply split into 5–7 narrow palmate lobes with sinuses reaching nearly to the petiole base.
+  * cucumber vs ridge_gourd vs sponge_gourd: cucumber has sharper 3–5 triangular lobes and rough scabrous surface; ridge_gourd/sponge_gourd have broader pentagonal/angled palmate blades with sharper dentate tips.
+- SOLANACEAE (compound & broad leaves):
+  * tomato vs potato: tomato has deeply incised-serrate irregular leaflets with crisp rugose texture; potato has smoother ovate entire-margined leaflets with smaller interjected folioles between main pairs.
+  * eggplant: large dull broad ovate wavy/lobed leaf often bearing fine stellate hairs and occasional prickles along the thick midrib/veins.
+- GRASSES (Poaceae):
+  * rice: narrow flat linear parallel-veined grass blade with membranous ligule/auricles; no massive thick white maize midrib.
+  * maize: wide strap-like blade with a thick, prominent pale-white central midrib.
+  * wheat: smooth narrow linear cereal blade (smaller than maize, often showing stripe/brown rust pustules).`;
+
+const DIFFERENTIAL_PATHOLOGY_RULES = `DIFFERENTIAL PLANT PATHOLOGY RULES (PRECISE SYMPTOM SEPARATION):
+- POTATO early_blight vs late_blight:
+  * early_blight (Alternaria solani): DRY dark-brown circular/angular spots with DISTINCT CONCENTRIC BULL'S-EYE RINGS bounded by minor veins, often bordered by narrow chlorotic yellow halos.
+  * late_blight (Phytophthora infestans): LARGE, irregular, rapidly spreading WATER-SOAKED greenish-black to dark-brown blotches WITHOUT concentric target rings, crossing veins and leaf margins, often with a pale-green chlorotic edge or whitish downy sporangia halo underneath.
+- BANANA black_sigatoka vs yellow_sigatoka:
+  * black_sigatoka (Pseudocercospora fijiensis): tiny dark reddish-brown specks elongating into JET-BLACK / dark-chocolate linear streaks parallel to veins that coalesce into wide blackened necrotic patches/bands.
+  * yellow_sigatoka (Pseudocercospora musae): PALE YELLOW streaks parallel to veins maturing into narrow rusty-brown oval spots with STRONG BRIGHT-YELLOW HALOS, less jet-black coalescence.
+- WHEAT yellow_stripe_rust vs brown_rust:
+  * yellow_stripe_rust (Puccinia striiformis): bright yellow-to-orange pustules arranged strictly in LONG LINEAR STRIPES/ROWS along the veins.
+  * brown_rust (Puccinia triticina): orange-brown/cinnamon round pustules SCATTERED randomly over the blade (not aligned in long continuous stripes).
+- PAPAYA ringspot_virus vs leaf_curl_virus:
+  * ringspot_virus (PRSV): strong yellow-green MOSAIC mottling, dark-green blistering, and NARROWED / DISTORTED "SHOESTRING" leaf lobes.
+  * leaf_curl_virus (PaLCuV): thick leathery dark-green leaves with severe downward/inward margin CURLING and swollen underside veins WITHOUT shoestring lobe narrowing.
+- RICE bacterial_leaf_blight vs blast vs brown_spot vs narrow_brown_spot:
+  * bacterial_leaf_blight: yellow-to-straw WATER-SOAKED STRIPES along leaf tips/margins with WAVY borders.
+  * blast: SPINDLE/DIAMOND spots with gray-white centers and dark-brown pointed margins.
+  * brown_spot: round/oval dark-brown spots with yellow chlorotic halos scattered on the blade.
+  * narrow_brown_spot: thin short reddish-brown streaks parallel to veins WITHOUT prominent yellow halos.`;
 
 export interface ImageInputMeta {
   originalWidth?: number;
@@ -181,11 +244,6 @@ export interface ImageInputMeta {
 const pass1SpeciesSchema = {
   type: Type.OBJECT,
   properties: {
-    subjectBox: subjectBoxSchema,
-    backgroundIgnored: {
-      type: Type.STRING,
-      description: 'Brief note of any background leaves, grass/weeds, or corner watermarks deliberately ignored outside the primary foreground leaf.',
-    },
     isPlantLeaf: {
       type: Type.BOOLEAN,
       description: 'True only if the image clearly shows a real plant leaf or plant foliage.',
@@ -193,21 +251,16 @@ const pass1SpeciesSchema = {
     canIdentify: {
       type: Type.BOOLEAN,
       description:
-        'False if blur, harsh sunlight glare, heavy shadow, obstruction, low detail, or off-frame leaf prevents confident crop species identification.',
+        'False if severe blur, harsh sunlight glare, heavy shadow, obstruction, or unreadable detail prevents confident crop species identification.',
     },
     qualityIssueCode: {
       type: Type.STRING,
       description:
         'One of: none, motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, not_a_leaf, crop_mismatch, ambiguous_symptoms.',
     },
-    rejectionReason: {
+    morphologicalFeatures: {
       type: Type.STRING,
-      description:
-        'If isPlantLeaf or canIdentify is false, describe the exact problem seen in the image (e.g., severe motion blur, blown-out direct sunlight glare washing out veins, landscape canopy shot too far).',
-    },
-    retakeTip: {
-      type: Type.STRING,
-      description: 'Concrete field instruction telling the user how to retake this specific photo.',
+      description: 'Observed leaf outline, lobing depth, margin teeth, trichomes/hairs (soft velvety vs coarse prickly), venation, and petiole/collar.',
     },
     primaryCropId: {
       type: Type.STRING,
@@ -215,61 +268,58 @@ const pass1SpeciesSchema = {
     },
     secondaryCropId: {
       type: Type.STRING,
-      description: 'Closest look-alike crop ID from the allowed list.',
+      description: 'Closest botanical look-alike crop ID from the allowed list.',
     },
     speciesConfidence: {
       type: Type.INTEGER,
-      description: 'Integer percentage 0 to 100 (e.g. 92, NEVER 0.92). Keep below 70 if key species traits are unclear or invisible.',
-    },
-    morphologicalFeatures: {
-      type: Type.STRING,
-      description: 'Observed venation, lobing depth, margin serration, surface hairs/wax, and petiole/collar on the primary foreground leaf.',
+      description: 'Integer percentage 0 to 100 (e.g. 92, NEVER 0.92). Keep below 68 if key species traits are unclear.',
     },
     lookAlikeNotes: {
       type: Type.STRING,
       description: 'Explicit explanation of why primaryCropId beat secondaryCropId and other look-alikes.',
     },
-    journalDefectCodes: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
-    },
-    journalNotes: {
+    rejectionReason: {
       type: Type.STRING,
-      description: 'Short publication quality review note.',
+      description:
+        'If isPlantLeaf or canIdentify is false, describe the exact problem seen in the image.',
+    },
+    retakeTip: {
+      type: Type.STRING,
+      description: 'Concrete field instruction telling the user how to retake this specific photo.',
+    },
+    subjectBox: subjectBoxSchema,
+    backgroundIgnored: {
+      type: Type.STRING,
+      description: 'Brief note of any background foliage, weeds, or watermarks outside the primary leaf.',
     },
   },
   propertyOrdering: [
-    'subjectBox',
-    'backgroundIgnored',
     'isPlantLeaf',
     'canIdentify',
     'qualityIssueCode',
-    'rejectionReason',
-    'retakeTip',
+    'morphologicalFeatures',
     'primaryCropId',
     'secondaryCropId',
     'speciesConfidence',
-    'morphologicalFeatures',
     'lookAlikeNotes',
-    'journalDefectCodes',
-    'journalNotes',
+    'rejectionReason',
+    'retakeTip',
+    'subjectBox',
+    'backgroundIgnored',
   ],
   required: [
-    'subjectBox',
-    'backgroundIgnored',
     'isPlantLeaf',
     'canIdentify',
     'qualityIssueCode',
-    'rejectionReason',
-    'retakeTip',
+    'morphologicalFeatures',
     'primaryCropId',
     'secondaryCropId',
     'speciesConfidence',
-    'morphologicalFeatures',
     'lookAlikeNotes',
-    'journalDefectCodes',
-    'journalNotes',
+    'rejectionReason',
+    'retakeTip',
+    'subjectBox',
+    'backgroundIgnored',
   ],
 };
 
@@ -280,32 +330,17 @@ function buildPass1SpeciesPrompt(scope: string): string {
       `- ${c.id} (${c.label} | ${c.scientificName} | Group: ${c.lookAlikeGroup} | Anatomy: ${c.leafMorphology} | Separation: ${c.distinguishingTraits})`
   );
 
-  return `You are a specialist agricultural botanist performing STAGE 1 (Foreground Leaf Lock, Photo Quality & Species Gate) ONLY.
-Do NOT diagnose diseases yet.
+  return `You are a specialist agricultural botanist performing STAGE 1 (Botanical Species Identification & Quality Gate) ONLY.
+Do NOT diagnose diseases yet—focus 100% on identifying the exact plant species from leaf shape, trichomes/hairs, margins, venation, and petiole anatomy.
+
+${SPECIES_DISAMBIGUATION_RULES}
 
 ${FOREGROUND_LOCK_GUIDE}
 
-CRITICAL ZERO-GUESSING POLICY:
-- NEVER guess a crop species when diagnostic leaf traits are unreadable or missing.
-- Inspect photo quality FIRST:
-  * Set isPlantLeaf=false & qualityIssueCode="not_a_leaf" if no real plant leaf is visible (screenshots, hands/soil only, flowers without leaves, microscopy).
-  * Set canIdentify=false & qualityIssueCode="motion_blur" if motion blur or out-of-focus softness hides venation, leaf margin, or surface texture on the primary foreground leaf.
-  * Set canIdentify=false & qualityIssueCode="overexposed_sunlight" if bright direct sunlight / specular glare washes out color, lamina texture, or edges.
-  * Set canIdentify=false & qualityIssueCode="too_dark_shadow" if deep shadow or underexposure makes the leaf too dark to inspect.
-  * Set canIdentify=false & qualityIssueCode="too_far_low_detail" if the shot is a wide landscape field / plot panorama or the leaf is too distant/tiny to inspect spots or margins cleanly.
-  * Set canIdentify=false & qualityIssueCode="obstructed_leaf" if fingers, dirt, droplets, or overlapping foliage hide key diagnostic areas of the primary leaf.
-  * Set canIdentify=false & qualityIssueCode="crop_mismatch" if the visible primary leaf clearly belongs to a species NOT in the allowed list below (e.g. taro/kochu, ornamental weed, tree not listed).
-- Whenever isPlantLeaf=false or canIdentify=false, explain the exact problem observed in rejectionReason and give an actionable retake instruction in retakeTip. Set speciesConfidence low (<50).
+QUALITY & ZERO-GUESSING POLICY:
+- Set isPlantLeaf=false & qualityIssueCode="not_a_leaf" if no real plant leaf lamina is visible (fruits only, soil/hands only, screenshots, microscopy).
+- Set canIdentify=false & qualityIssueCode to one of [motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, crop_mismatch] ONLY when leaf traits are genuinely unreadable or outside the allowed species list. If clear multi-leaf plant blades of a crop (like 6 bottle gourd leaves or clean rice leaves) are clearly visible, identify them cleanly rather than rejecting!
 - Return speciesConfidence as an INTEGER 0 to 100 (e.g. 92), NEVER a 0..1 decimal.
-
-${JOURNAL_AUDIT_PROMPT_GUIDE}
-
-Look-alike botanical groups:
-- Cucurbits: bitter_gourd vs sponge_gourd vs ridge_gourd vs bottle_gourd vs snake_gourd vs pumpkin vs zucchini vs cucumber.
-- Solanaceae: tomato vs potato vs eggplant vs chili.
-- Brassicas: cauliflower vs cabbage vs mustard vs radish vs turnip.
-- Legumes: bean vs yardlong_bean vs black_gram vs groundnut.
-- Grasses: rice vs maize vs wheat vs sugarcane.
 
 ALLOWED CROP IDS:
 ${lines.join('\n')}`;
@@ -316,46 +351,32 @@ ${lines.join('\n')}`;
 const pass2PathologySchema = {
   type: Type.OBJECT,
   properties: {
-    subjectBox: subjectBoxSchema,
-    backgroundIgnored: {
-      type: Type.STRING,
-      description: 'Peripheral background foliage, weeds, or watermarks ignored outside the primary foreground leaf.',
-    },
+    pathologyMarkers: { type: Type.STRING, description: 'Exact lesion geometry, rings vs water-soaked spread, halo, color, pustule stripes/scatter, or feeding pattern.' },
     diagnosisCertain: {
       type: Type.BOOLEAN,
       description:
-        'False if lesions, halos, mildew/rust pustules, or surface texture on the primary foreground leaf are blurry, washed out by glare, in dark shadow, invisible, or too ambiguous to assign a disease without guessing.',
+        'False if lesions, halos, mildew/rust pustules, or surface texture are blurry, washed out by glare, in dark shadow, or genuinely ambiguous without guessing.',
     },
     qualityIssueCode: {
       type: Type.STRING,
       description:
         'One of: none, motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, not_a_leaf, crop_mismatch, ambiguous_symptoms.',
     },
-    uncertaintyReason: {
-      type: Type.STRING,
-      description: 'If diagnosisCertain is false, state specifically what cannot be seen or why guessing would risk a wrong label.',
-    },
-    retakeTip: {
-      type: Type.STRING,
-      description: 'Concrete field guidance for retaking a sharp, evenly lit close-up of the symptoms.',
-    },
     cropId: { type: Type.STRING },
     diseaseId: { type: Type.STRING },
     diseaseConfidence: {
       type: Type.INTEGER,
-      description: 'Integer percentage 0 to 100 (e.g. 90, NEVER 0.90). Keep <65 if uncertain.',
+      description: 'Integer percentage 0 to 100 (e.g. 91, NEVER 0.91). Keep <65 if uncertain.',
     },
-    pathologyMarkers: { type: Type.STRING, description: 'Exact lesion geometry, halo, color, sporulation, or feeding pattern on the primary leaf.' },
-    careAction: { type: Type.STRING, description: 'Concise dataset verification or agronomic management note.' },
-    journalDefectCodes: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
-    },
-    journalNotes: {
+    uncertaintyReason: {
       type: Type.STRING,
-      description: 'Short publication quality review note.',
+      description: 'If diagnosisCertain is false, state specifically what cannot be seen.',
     },
+    retakeTip: {
+      type: Type.STRING,
+      description: 'Concrete field guidance for retaking a sharp, evenly lit close-up.',
+    },
+    careAction: { type: Type.STRING, description: 'Concise dataset verification or agronomic management note.' },
     topCandidates: {
       type: Type.ARRAY,
       items: {
@@ -369,38 +390,52 @@ const pass2PathologySchema = {
         required: ['cropId', 'diseaseId', 'confidence', 'rationale'],
       },
     },
+    subjectBox: subjectBoxSchema,
+    backgroundIgnored: {
+      type: Type.STRING,
+      description: 'Peripheral background foliage, weeds, or watermarks ignored outside the primary foreground leaf.',
+    },
+    journalDefectCodes: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
+    },
+    journalNotes: {
+      type: Type.STRING,
+      description: 'Short publication quality review note.',
+    },
   },
   propertyOrdering: [
-    'subjectBox',
-    'backgroundIgnored',
+    'pathologyMarkers',
     'diagnosisCertain',
     'qualityIssueCode',
-    'uncertaintyReason',
-    'retakeTip',
     'cropId',
     'diseaseId',
     'diseaseConfidence',
-    'pathologyMarkers',
+    'uncertaintyReason',
+    'retakeTip',
     'careAction',
+    'topCandidates',
+    'subjectBox',
+    'backgroundIgnored',
     'journalDefectCodes',
     'journalNotes',
-    'topCandidates',
   ],
   required: [
-    'subjectBox',
-    'backgroundIgnored',
+    'pathologyMarkers',
     'diagnosisCertain',
     'qualityIssueCode',
-    'uncertaintyReason',
-    'retakeTip',
     'cropId',
     'diseaseId',
     'diseaseConfidence',
-    'pathologyMarkers',
+    'uncertaintyReason',
+    'retakeTip',
     'careAction',
+    'topCandidates',
+    'subjectBox',
+    'backgroundIgnored',
     'journalDefectCodes',
     'journalNotes',
-    'topCandidates',
   ],
 };
 
@@ -413,20 +448,21 @@ function buildPass2PathologyPrompt(candidateCropIds: string[]): string {
     const clsLines = crop.classes
       .map((cls) => `  * ${cls.id} (${cls.label} | ${cls.pathogenType} | ${cls.causalAgent}): ${cls.visualMarkers}`)
       .join('\n');
-    return `CROP ${crop.id} (${crop.label}):\n${clsLines}`;
+    return `CROP ${crop.id} (${crop.label} | ${crop.scientificName} | Separation: ${crop.distinguishingTraits}):\n${clsLines}`;
   });
 
-  return `You are a plant pathologist performing STAGE 2 (Foreground Leaf Pathology Diagnosis) strictly constrained to the pre-identified candidate crop(s).
+  return `You are a specialist plant pathologist performing STAGE 2 (Foreground Pathology Diagnosis & Look-Alike Verification) strictly among the candidate crop(s) below.
+If two candidate crops are provided below, verify BOTH species traits (e.g., coarse prickly pumpkin hairs vs soft velvety bottle gourd hairs, or tomato vs potato leaflets) AND disease markers before outputting the best (cropId, diseaseId).
+
+${DIFFERENTIAL_PATHOLOGY_RULES}
+
 ${FOREGROUND_LOCK_GUIDE}
 
-Inspect lesion shape, margins, chlorotic halos, vein delimitation, upper vs lower leaf mildew/rust pustules, viral mottling/curling, or insect scraping ONLY inside subjectBox.
-
 CRITICAL ZERO-GUESSING POLICY:
-- NEVER guess a disease class (or default to "healthy") if lesion details, spots, or surface texture are blurry, washed out by bright sunlight glare, obscured by shadow/water/dust, too far away, or genuinely ambiguous between diseases.
-- If you cannot diagnose confidently from visible evidence, set diagnosisCertain=false, choose the most accurate qualityIssueCode (motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, or ambiguous_symptoms), explain the exact missing detail in uncertaintyReason, write how to retake in retakeTip, and set diseaseConfidence < 65.
-- Only select "healthy" when the primary foreground leaf lamina is sharp, evenly lit, and demonstrably free of lesions, chlorosis, mosaic, or pest damage (even if a background leaf is yellow!).
-- Return all confidence scores as INTEGERS 0 to 100 (e.g. 91), NEVER decimals like 0.91.
-- Do NOT invent disease IDs outside the exact list below.
+- NEVER guess a disease class (or default to "healthy") if lesion details, spots, or surface texture are blurry, washed out by glare, dark shadow, or genuinely unreadable.
+- Only select "healthy" when the focal leaf lamina is sharp and demonstrably free of lesions, chlorosis, mosaic, or pest damage.
+- Return all confidence scores as INTEGERS 0 to 100 (e.g. 92), NEVER decimals like 0.92.
+- Do NOT invent crop or disease IDs outside the exact list below.
 
 ${JOURNAL_AUDIT_PROMPT_GUIDE}
 
@@ -439,35 +475,21 @@ ${sections.join('\n\n')}`;
 const singlePassSchema = {
   type: Type.OBJECT,
   properties: {
-    subjectBox: subjectBoxSchema,
-    backgroundIgnored: {
-      type: Type.STRING,
-      description: 'Background canopy leaves, weeds, soil, or watermarks ignored outside subjectBox.',
-    },
     isPlantLeaf: { type: Type.BOOLEAN },
     canIdentify: { type: Type.BOOLEAN },
     qualityIssueCode: { type: Type.STRING },
-    rejectionReason: { type: Type.STRING },
-    retakeTip: { type: Type.STRING },
+    morphologicalFeatures: { type: Type.STRING },
+    pathologyMarkers: { type: Type.STRING },
     cropId: { type: Type.STRING },
     diseaseId: { type: Type.STRING },
     confidence: {
       type: Type.INTEGER,
       description: 'Integer percentage 0 to 100 (e.g. 93). NEVER return 0.93.',
     },
-    morphologicalFeatures: { type: Type.STRING },
-    pathologyMarkers: { type: Type.STRING },
     lookAlikeNotes: { type: Type.STRING },
     careAction: { type: Type.STRING },
-    journalDefectCodes: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
-    },
-    journalNotes: {
-      type: Type.STRING,
-      description: 'Short publication quality review note.',
-    },
+    rejectionReason: { type: Type.STRING },
+    retakeTip: { type: Type.STRING },
     topCandidates: {
       type: Type.ARRAY,
       items: {
@@ -481,44 +503,58 @@ const singlePassSchema = {
         required: ['cropId', 'diseaseId', 'confidence', 'rationale'],
       },
     },
+    subjectBox: subjectBoxSchema,
+    backgroundIgnored: {
+      type: Type.STRING,
+      description: 'Background canopy leaves, weeds, soil, or watermarks ignored outside subjectBox.',
+    },
+    journalDefectCodes: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
+    },
+    journalNotes: {
+      type: Type.STRING,
+      description: 'Short publication quality review note.',
+    },
   },
   propertyOrdering: [
-    'subjectBox',
-    'backgroundIgnored',
     'isPlantLeaf',
     'canIdentify',
     'qualityIssueCode',
-    'rejectionReason',
-    'retakeTip',
+    'morphologicalFeatures',
+    'pathologyMarkers',
     'cropId',
     'diseaseId',
     'confidence',
-    'morphologicalFeatures',
-    'pathologyMarkers',
     'lookAlikeNotes',
     'careAction',
+    'rejectionReason',
+    'retakeTip',
+    'topCandidates',
+    'subjectBox',
+    'backgroundIgnored',
     'journalDefectCodes',
     'journalNotes',
-    'topCandidates',
   ],
   required: [
-    'subjectBox',
-    'backgroundIgnored',
     'isPlantLeaf',
     'canIdentify',
     'qualityIssueCode',
-    'rejectionReason',
-    'retakeTip',
+    'morphologicalFeatures',
+    'pathologyMarkers',
     'cropId',
     'diseaseId',
     'confidence',
-    'morphologicalFeatures',
-    'pathologyMarkers',
     'lookAlikeNotes',
     'careAction',
+    'rejectionReason',
+    'retakeTip',
+    'topCandidates',
+    'subjectBox',
+    'backgroundIgnored',
     'journalDefectCodes',
     'journalNotes',
-    'topCandidates',
   ],
 };
 
@@ -528,11 +564,14 @@ function buildSinglePassPrompt(scope: string): string {
     const classIds = crop.classes.map((c) => c.id).join(', ');
     return `- ${crop.id} (${crop.leafMorphology}) -> [${classIds}]`;
   });
-  return `Classify the PRIMARY FOREGROUND leaf in this image into one cropId and one diseaseId from the allowed taxonomy.
+  return `Classify the focal leaf (or clean same-crop leaf group) into one cropId and one diseaseId from the allowed taxonomy.
+${SPECIES_DISAMBIGUATION_RULES}
+
+${DIFFERENTIAL_PATHOLOGY_RULES}
+
 ${FOREGROUND_LOCK_GUIDE}
 
-ZERO-GUESSING RULE: Never guess crop or disease if the primary foreground leaf inside subjectBox is blurry/out-of-focus (motion_blur—even if background weeds are sharp!), overexposed by sunlight glare (overexposed_sunlight), too dark (too_dark_shadow), too distant / landscape plot panorama (too_far_low_detail), obstructed (obstructed_leaf), not a close-up leaf such as a hanging fruit/gourd on a trellis (not_a_leaf), belongs to a species outside the allowed taxonomy (crop_mismatch), or symptoms are unclear (ambiguous_symptoms). Set isPlantLeaf=false or canIdentify=false, explain the exact visual defect in rejectionReason, and write how to retake in retakeTip.
-Return confidence as an INTEGER 0 to 100 (e.g. 92), NEVER a 0..1 decimal.
+ZERO-GUESSING RULE: Reject (isPlantLeaf=false or canIdentify=false) ONLY if no plant leaf is visible (e.g. fruits only), or blur/glare/shadow/obstruction hides diagnostic traits, or species is outside allowed taxonomy. Return confidence as an INTEGER 0 to 100 (e.g. 92), NEVER a 0..1 decimal.
 
 ${JOURNAL_AUDIT_PROMPT_GUIDE}
 
@@ -737,9 +776,9 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
     };
   }
 
-  // PASS 1 (Un-locked multi-crop scope): Foreground Subject Lock, Quality & Species Gate
+  // PASS 1 (Un-locked multi-crop scope): Focused Botanical Species & Quality Gate
   const pass1Prompt = buildPass1SpeciesPrompt(scope);
-  const pass1UserMsg = `Locate the single closest foreground leaf in subjectBox, note ignored background foliage/watermarks, verify quality, and identify its exact botanical crop species.`;
+  const pass1UserMsg = `Identify the botanical crop species from leaf morphology, margin teeth, trichomes/hairs, venation, and petiole. Ignore background clutter/watermarks and do not guess if blurry or not a leaf.`;
 
   const p1Res = await generateWithResilience(ai, (model) => ({
     model,
@@ -759,26 +798,19 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
   const p1Box = normalizeSubjectBox(p1.subjectBox);
   const p1BgIgnored = String(p1.backgroundIgnored || '').trim();
   const p1Journal = mergeJournalAudit({
-    aiIssues: p1.journalDefectCodes,
-    aiSummary: String(p1.journalNotes || ''),
+    aiIssues: [],
+    aiSummary: '',
     originalWidth: meta.originalWidth,
     originalHeight: meta.originalHeight,
     filename: meta.filename,
   });
 
-  const boxMaxSpan = p1Box ? Math.max(p1Box.xmax - p1Box.xmin, p1Box.ymax - p1Box.ymin) : 1000;
-  const tooSmallTinySubject = boxMaxSpan < 220;
-
   const p1Gate = evaluateClassificationGate({
     isPlantLeaf,
-    canIdentify: p1CanIdentify && !tooSmallTinySubject,
-    qualityIssueCode: tooSmallTinySubject ? 'too_far_low_detail' : p1.qualityIssueCode,
-    rejectionReason: tooSmallTinySubject
-      ? 'Only a tiny distant leaf (<22% of frame) was found behind foreground objects — move closer so the target leaf fills the center.'
-      : String(p1.rejectionReason || ''),
-    retakeTip: tooSmallTinySubject
-      ? 'Move the camera closer (15–30 cm) so a single focal leaf blade fills the viewfinder center.'
-      : String(p1.retakeTip || ''),
+    canIdentify: p1CanIdentify,
+    qualityIssueCode: p1.qualityIssueCode,
+    rejectionReason: String(p1.rejectionReason || ''),
+    retakeTip: String(p1.retakeTip || ''),
     speciesConfidence,
     diseaseConfidence: 100, // evaluated in Pass 2
     matched: Boolean(getCropById(String(p1.primaryCropId || ''))),
@@ -810,21 +842,26 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
     };
   }
 
-  const resolvedPrimary = getCropById(String(p1.primaryCropId || ''))?.id ?? scopedCrops[0].id;
-  const resolvedSecondary = getCropById(String(p1.secondaryCropId || ''))?.id;
+  const primaryDef = getCropById(String(p1.primaryCropId || '')) ?? scopedCrops[0];
+  const secondaryDef = getCropById(String(p1.secondaryCropId || ''));
+  const resolvedPrimary = primaryDef.id;
+  const resolvedSecondary = secondaryDef?.id;
+  const sameLookAlikeGroup = Boolean(
+    secondaryDef && secondaryDef.id !== resolvedPrimary && secondaryDef.lookAlikeGroup === primaryDef.lookAlikeGroup
+  );
 
   const candidateCropIds =
-    speciesConfidence < 82 && resolvedSecondary && resolvedSecondary !== resolvedPrimary
+    resolvedSecondary && resolvedSecondary !== resolvedPrimary && (speciesConfidence < 92 || sameLookAlikeGroup)
       ? [resolvedPrimary, resolvedSecondary]
       : [resolvedPrimary];
 
-  // PASS 2: Constrained Disease Pathology Diagnosis on primary foreground leaf
+  // PASS 2: High-Precision Pathology Diagnosis + Look-Alike Cross-Verification
   const pass2Prompt = buildPass2PathologyPrompt(candidateCropIds);
-  const pass2UserMsg = `Stage 1 locked the primary foreground ${resolvedPrimary} leaf (${speciesConfidence}% species confidence; subjectBox: ${
-    p1Box ? `${p1Box.xmin},${p1Box.ymin}..${p1Box.xmax},${p1Box.ymax}` : 'center'
+  const pass2UserMsg = `Stage 1 botanical analysis: primary=${resolvedPrimary} (${speciesConfidence}%${
+    resolvedSecondary && resolvedSecondary !== resolvedPrimary ? `, look-alike=${resolvedSecondary}` : ''
   }; morphology: ${String(
     p1.morphologicalFeatures || ''
-  )}). Diagnose ONLY that foreground leaf from the allowed list for ${candidateCropIds.join(' or ')}. Ignore peripheral/background leaves. If symptoms are blurry, glared, dark, or ambiguous, set diagnosisCertain=false.`;
+  )}). Verify species & diagnose the exact disease_id from the allowed list for ${candidateCropIds.join(' or ')}. Apply differential pathology rules closely (e.g. potato concentric target rings vs irregular water-soaked late blight; banana black streaks vs yellow halos; pumpkin coarse bristles vs bottle gourd soft velvety hairs).`;
 
   const p2Res = await generateWithResilience(ai, (model) => ({
     model,
@@ -833,7 +870,9 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
       systemInstruction: pass2Prompt,
       responseMimeType: 'application/json',
       responseSchema: pass2PathologySchema,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+      thinkingConfig: {
+        thinkingLevel: model === 'gemini-4-hydrogen' ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM,
+      },
     },
   }));
 
@@ -845,13 +884,10 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
 
   const p2Box = normalizeSubjectBox(p2.subjectBox) || p1Box;
   const bgIgnored = String(p2.backgroundIgnored || p1BgIgnored).trim();
-  const combinedDefectCodes = [
-    ...(Array.isArray(p1.journalDefectCodes) ? p1.journalDefectCodes : []),
-    ...(Array.isArray(p2.journalDefectCodes) ? p2.journalDefectCodes : []),
-  ];
+  const combinedDefectCodes = Array.isArray(p2.journalDefectCodes) ? p2.journalDefectCodes : [];
   const journalAudit = mergeJournalAudit({
     aiIssues: combinedDefectCodes,
-    aiSummary: String(p2.journalNotes || p1.journalNotes || ''),
+    aiSummary: String(p2.journalNotes || ''),
     originalWidth: meta.originalWidth,
     originalHeight: meta.originalHeight,
     filename: meta.filename,
@@ -982,21 +1018,12 @@ async function classifySinglePassBaseline(
     filename: meta.filename,
   });
 
-  const boxMaxSpan = subjectBox
-    ? Math.max(subjectBox.xmax - subjectBox.xmin, subjectBox.ymax - subjectBox.ymin)
-    : 1000;
-  const tooSmallTinySubject = boxMaxSpan < 220;
-
   const gate = evaluateClassificationGate({
     isPlantLeaf,
-    canIdentify: canIdentify && !tooSmallTinySubject,
-    qualityIssueCode: tooSmallTinySubject ? 'too_far_low_detail' : parsed.qualityIssueCode,
-    rejectionReason: tooSmallTinySubject
-      ? 'Only a tiny distant leaf (<22% of frame) was found behind foreground objects — move closer so the target leaf fills the center.'
-      : String(parsed.rejectionReason || ''),
-    retakeTip: tooSmallTinySubject
-      ? 'Move the camera closer (15–30 cm) so a single focal leaf blade fills the viewfinder center.'
-      : String(parsed.retakeTip || ''),
+    canIdentify,
+    qualityIssueCode: parsed.qualityIssueCode,
+    rejectionReason: String(parsed.rejectionReason || ''),
+    retakeTip: String(parsed.retakeTip || ''),
     speciesConfidence: confidence,
     diseaseConfidence: confidence,
     matched: validated.matched,
