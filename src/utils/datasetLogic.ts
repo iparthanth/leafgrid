@@ -713,7 +713,7 @@ export function parseUpstreamApiError(err: unknown): {
       'AI model is temporarily experiencing high demand (503). Automatic retries and backup capacity were busy—please wait a few seconds and tap Retry.';
   } else if (status === 429) {
     friendlyMessage =
-      'API rate limit or quota reached (429). Wait a few seconds, or switch to Rapid Shutter mode and retry.';
+      'API rate limit or quota reached (429). Wait a few seconds and retry.';
   } else if (status === 403 || status === 400) {
     if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
       friendlyMessage =

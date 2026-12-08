@@ -86,7 +86,10 @@ async function generateWithResilience(
             throw new UpstreamAiError(parsed.message, parsed.status);
           }
           if (parsed.status === 429) {
-            modelCooldownUntil[model] = Date.now() + 20000;
+            const isDailyQuota = /per_day|daily|limit:\s*0|exceeded your current quota/i.test(
+              err instanceof Error ? err.message : String(err)
+            );
+            modelCooldownUntil[model] = Date.now() + (isDailyQuota ? 300000 : 45000);
             break; // Immediately switch to fallback model rather than sleeping on a rate-limited model
           }
           if (attempt + 1 < attempts) {
@@ -1418,23 +1421,89 @@ async function startServer() {
 2. Common published leaf datasets or extension guides covering this class.
 3. Field collection tips (lighting, leaf angle, adaxial vs abaxial side) for training high-accuracy CV models.`;
 
-      const response = await generateWithResilience(ai, (model) => ({
-        model,
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      }));
+      // 1. Try live Google Search grounding once without poisoning shared image-model cooldowns
+      try {
+        const groundedRes = await ai.models.generateContent({
+          model: RESILIENT_MODELS[0],
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        });
+        const chunks = groundedRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const sources = chunks
+          .map((c: { web?: { uri?: string; title?: string } }) => c.web)
+          .filter((w): w is { uri: string; title: string } => Boolean(w?.uri));
+        if (groundedRes.text) {
+          return res.json({
+            summary: groundedRes.text,
+            sources,
+          });
+        }
+      } catch (searchErr) {
+        const parsedSearch = parseUpstreamApiError(searchErr);
+        console.warn('[api/research-disease] Google Search grounding unavailable, switching to Wikipedia + AI synthesis:', parsedSearch.message);
+      }
 
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-      const sources = chunks
-        .map((c: { web?: { uri?: string; title?: string } }) => c.web)
-        .filter((w): w is { uri: string; title: string } => Boolean(w?.uri));
+      // 2. Fallback: Fetch live Wikipedia plant-pathology references & synthesize via resilient Gemini text pass
+      const wikiSources: Array<{ uri: string; title: string; snippet: string }> = [];
+      try {
+        const searchTerms = [
+          `${crop.label} ${disease.id === 'healthy' ? crop.scientificName : disease.label}`,
+          disease.causalAgent && !/^(none|abiotic|physiological|multiple)/i.test(disease.causalAgent)
+            ? disease.causalAgent.replace(/\(.*?\)/g, '').split('/')[0].trim()
+            : crop.scientificName,
+        ];
+        const seenPageIds = new Set<number>();
+        for (const term of searchTerms) {
+          const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+            term
+          )}&srlimit=3&format=json`;
+          const wRes = await fetch(wikiUrl, {
+            headers: { 'User-Agent': 'LeafGridResearchApp/1.0' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!wRes.ok) continue;
+          const wJson = await wRes.json();
+          const hits = Array.isArray(wJson?.query?.search) ? wJson.query.search : [];
+          for (const hit of hits) {
+            if (typeof hit?.pageid === 'number' && !seenPageIds.has(hit.pageid)) {
+              seenPageIds.add(hit.pageid);
+              wikiSources.push({
+                uri: `https://en.wikipedia.org/?curid=${hit.pageid}`,
+                title: `${String(hit.title || 'Wikipedia Reference')} — Wikipedia`,
+                snippet: String(hit.snippet || '').replace(/<[^>]+>/g, ''),
+              });
+            }
+            if (wikiSources.length >= 4) break;
+          }
+          if (wikiSources.length >= 4) break;
+        }
+      } catch {
+        // Proceed with built-in taxonomic markers if offline
+      }
 
-      return res.json({
-        summary: response.text || 'No grounded summary returned.',
-        sources,
-      });
+      const publicSources = wikiSources.map(({ uri, title }) => ({ uri, title }));
+      const excerptBlock = wikiSources.length
+        ? `\n\nRetrieved reference excerpts:\n${wikiSources.map((s) => `- ${s.title}: ${s.snippet}`).join('\n')}`
+        : '';
+
+      try {
+        const synthRes = await generateWithResilience(ai, (model) => ({
+          model,
+          contents: `${prompt}\n\nVerified LeafGrid Morphology: ${crop.leafMorphology}\nVerified Pathology Markers: ${disease.visualMarkers}${excerptBlock}`,
+        }));
+        return res.json({
+          summary: synthRes.text || `${crop.label} — ${disease.label} (${disease.causalAgent}): ${disease.visualMarkers}`,
+          sources: publicSources,
+        });
+      } catch {
+        // Final offline-resilient fallback using built-in curated taxonomy + fetched Wikipedia links
+        return res.json({
+          summary: `1. Diagnostic Symptoms (${crop.label} — ${disease.label}): ${disease.visualMarkers}\n2. Botanical Look-Alike Separation: ${crop.distinguishingTraits}\n3. Field Collection Guidance: Frame one sharp, evenly lit foreground leaf in the center; keep bright background leaves out of focus or use Plant Lock first.`,
+          sources: publicSources,
+        });
+      }
     } catch (err: unknown) {
       const parsed = err instanceof UpstreamAiError
         ? { status: err.statusCode, message: err.message }
