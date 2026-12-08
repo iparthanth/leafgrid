@@ -10,6 +10,7 @@ export interface AppSettings {
   scope: string;
   mode: 'precision' | 'fast';
   targetPerClass: number;
+  lockedPlantCrop?: string | null;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -161,16 +162,17 @@ export async function clearRetakeItems(): Promise<void> {
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return { scope: 'rice_9', mode: 'fast', targetPerClass: 50 };
+    if (!raw) return { scope: 'rice_9', mode: 'fast', targetPerClass: 50, lockedPlantCrop: null };
     const parsed = JSON.parse(raw);
     const parsedTarget = Number(parsed.targetPerClass);
     return {
       scope: typeof parsed.scope === 'string' ? parsed.scope : 'rice_9',
       mode: parsed.mode === 'precision' ? 'precision' : 'fast',
       targetPerClass: Number.isFinite(parsedTarget) && parsedTarget >= 1 ? Math.round(parsedTarget) : 50,
+      lockedPlantCrop: typeof parsed.lockedPlantCrop === 'string' && parsed.lockedPlantCrop ? parsed.lockedPlantCrop : null,
     };
   } catch {
-    return { scope: 'rice_9', mode: 'fast', targetPerClass: 50 };
+    return { scope: 'rice_9', mode: 'fast', targetPerClass: 50, lockedPlantCrop: null };
   }
 }
 

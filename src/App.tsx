@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Database, Download, FlaskConical, Server } from 'lucide-react';
 import { CaptureWorkspace } from './components/CaptureWorkspace';
 import { DatasetExplorer } from './components/DatasetExplorer';
@@ -23,14 +23,20 @@ import { exportDatasetZip } from './utils/zipExporter';
 type ActiveTab = 'capture' | 'dataset' | 'taxonomy' | 'deploy';
 
 export default function App() {
+  const initialSettings = useRef(loadSettings()).current;
   const [activeTab, setActiveTab] = useState<ActiveTab>('capture');
-  const [scope, setScope] = useState<string>(() => loadSettings().scope);
-  const [mode, setMode] = useState<'precision' | 'fast'>(() => loadSettings().mode);
-  const [targetPerClass, setTargetPerClass] = useState<number>(() => loadSettings().targetPerClass);
+  const [scope, setScope] = useState<string>(initialSettings.scope);
+  const [mode, setMode] = useState<'precision' | 'fast'>(initialSettings.mode);
+  const [targetPerClass, setTargetPerClass] = useState<number>(initialSettings.targetPerClass);
+  const [lockedPlantCrop, setLockedPlantCrop] = useState<string | null>(initialSettings.lockedPlantCrop ?? null);
   const [samples, setSamples] = useState<CapturedLeafSample[]>([]);
   const [retakeItems, setRetakeItems] = useState<RetakePhotoItem[]>([]);
   const [selectedFolder, setSelectedFolder] = useState<{ cropId: string; diseaseId: string } | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+
+  const previousMultiScopeRef = useRef<string>(
+    initialSettings.scope.startsWith('crop:') ? 'all_37' : initialSettings.scope
+  );
 
   useEffect(() => {
     Promise.all([loadAllSamples(), loadRetakeItems()]).then(([loadedSamples, loadedRetakes]) => {
@@ -41,23 +47,56 @@ export default function App() {
 
   const handleScopeChange = useCallback((nextScope: string) => {
     setScope(nextScope);
-    saveSettings({ scope: nextScope, mode, targetPerClass });
+    if (!nextScope.startsWith('crop:')) {
+      previousMultiScopeRef.current = nextScope;
+    }
+    const nextLocked = nextScope.startsWith('crop:') ? nextScope.slice(5) : null;
+    setLockedPlantCrop(nextLocked);
+    saveSettings({ scope: nextScope, mode, targetPerClass, lockedPlantCrop: nextLocked });
   }, [mode, targetPerClass]);
+
+  const handleLockPlantCrop = useCallback((cropId: string | null) => {
+    if (cropId) {
+      if (!scope.startsWith('crop:')) {
+        previousMultiScopeRef.current = scope;
+      }
+      const nextScope = `crop:${cropId}`;
+      setLockedPlantCrop(cropId);
+      setScope(nextScope);
+      saveSettings({ scope: nextScope, mode, targetPerClass, lockedPlantCrop: cropId });
+    } else {
+      const fallbackScope = previousMultiScopeRef.current || 'all_37';
+      setLockedPlantCrop(null);
+      setScope(fallbackScope);
+      saveSettings({ scope: fallbackScope, mode, targetPerClass, lockedPlantCrop: null });
+    }
+  }, [mode, scope, targetPerClass]);
 
   const handleModeChange = useCallback((nextMode: 'precision' | 'fast') => {
     setMode(nextMode);
-    saveSettings({ scope, mode: nextMode, targetPerClass });
-  }, [scope, targetPerClass]);
+    saveSettings({ scope, mode: nextMode, targetPerClass, lockedPlantCrop });
+  }, [lockedPlantCrop, scope, targetPerClass]);
 
   const handleTargetPerClassChange = useCallback((nextTarget: number) => {
     const safeTarget = Math.max(1, Math.min(5000, Math.round(nextTarget) || 50));
     setTargetPerClass(safeTarget);
-    saveSettings({ scope, mode, targetPerClass: safeTarget });
-  }, [mode, scope]);
+    saveSettings({ scope, mode, targetPerClass: safeTarget, lockedPlantCrop });
+  }, [lockedPlantCrop, mode, scope]);
 
   const handleAddSample = useCallback((sample: CapturedLeafSample) => {
     setSamples((prev) => [sample, ...prev]);
     saveSample(sample);
+  }, []);
+
+  const handleUpdateSample = useCallback((sampleId: string, patch: Partial<CapturedLeafSample>) => {
+    setSamples((prev) =>
+      prev.map((s) => {
+        if (s.id !== sampleId) return s;
+        const updated = { ...s, ...patch };
+        saveSample(updated);
+        return updated;
+      })
+    );
   }, []);
 
   const handleAddRetakeItem = useCallback((item: RetakePhotoItem) => {
@@ -104,11 +143,11 @@ export default function App() {
     setActiveTab('dataset');
   }, []);
 
-  const handleExportZip = useCallback(async () => {
+  const handleExportZip = useCallback(async (journalReadyOnly = false) => {
     if (samples.length === 0 || isExporting) return;
     setIsExporting(true);
     try {
-      const { blob, filename } = await exportDatasetZip(samples, scope);
+      const { blob, filename } = await exportDatasetZip(samples, scope, { journalReadyOnly });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -190,7 +229,7 @@ export default function App() {
             <button
               type="button"
               disabled={samples.length === 0 || isExporting}
-              onClick={handleExportZip}
+              onClick={() => handleExportZip(false)}
               className="inline-flex items-center gap-2 rounded-lg bg-[#132219] px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-900 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -209,9 +248,12 @@ export default function App() {
             onModeChange={handleModeChange}
             targetPerClass={targetPerClass}
             onTargetPerClassChange={handleTargetPerClassChange}
+            lockedPlantCrop={lockedPlantCrop}
+            onLockPlantCrop={handleLockPlantCrop}
             samples={samples}
             retakeItems={retakeItems}
             onAddSample={handleAddSample}
+            onUpdateSample={handleUpdateSample}
             onAddRetakeItem={handleAddRetakeItem}
             onRemoveRetakeItem={handleRemoveRetakeItem}
             onClearRetakes={handleClearRetakes}
@@ -227,6 +269,7 @@ export default function App() {
             selectedFolder={selectedFolder}
             onSelectFolder={setSelectedFolder}
             onReassignSample={handleReassignSample}
+            onUpdateSample={handleUpdateSample}
             onDeleteSample={handleDeleteSample}
             onClearAll={handleClearAll}
             onExportZip={handleExportZip}

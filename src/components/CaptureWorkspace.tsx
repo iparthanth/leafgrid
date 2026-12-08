@@ -3,17 +3,22 @@ import {
   AlertTriangle,
   Camera,
   Check,
+  Crop,
   FlipHorizontal2,
   FolderOpen,
   Globe,
   ImagePlus,
   Loader2,
+  Lock,
   Pause,
   Play,
   RefreshCw,
+  ScanSearch,
   Search,
+  ShieldAlert,
   Sparkles,
   Trash2,
+  Unlock,
   Upload,
   X,
   Zap,
@@ -30,13 +35,20 @@ import {
   ClassCountEntry,
   computeClassBalanceSummary,
   computeLiveClassCounts,
+  findDuplicateHash,
+  JOURNAL_DEFECT_LABELS,
   makeClassKey,
   normalizeQualityIssueCode,
   QUALITY_ISSUE_LABELS,
   QualityIssueCode,
   RetakePhotoItem,
 } from '../utils/datasetLogic';
-import { captureVideoFrame, prepareImageFile } from '../utils/imagePrep';
+import {
+  captureVideoFrame,
+  cropDataUrlToSubjectBox,
+  PreparedImageResult,
+  prepareImageFile,
+} from '../utils/imagePrep';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface CaptureWorkspaceProps {
@@ -46,9 +58,12 @@ interface CaptureWorkspaceProps {
   onModeChange: (mode: 'precision' | 'fast') => void;
   targetPerClass: number;
   onTargetPerClassChange: (target: number) => void;
+  lockedPlantCrop: string | null;
+  onLockPlantCrop: (cropId: string | null) => void;
   samples: CapturedLeafSample[];
   retakeItems: RetakePhotoItem[];
   onAddSample: (sample: CapturedLeafSample) => void;
+  onUpdateSample: (sampleId: string, patch: Partial<CapturedLeafSample>) => void;
   onAddRetakeItem: (item: RetakePhotoItem) => void;
   onRemoveRetakeItem: (id: string) => void;
   onClearRetakes: () => void;
@@ -59,13 +74,13 @@ interface CaptureWorkspaceProps {
 interface QueueItem {
   id: string;
   filename: string;
-  status: 'queued' | 'processing' | 'done' | 'retake' | 'error';
+  status: 'queued' | 'processing' | 'done' | 'retake' | 'duplicate' | 'error';
   error?: string;
   issueCode?: QualityIssueCode;
   file?: File;
 }
 
-type QueueFilter = 'all' | 'retake' | 'error' | 'done';
+type QueueFilter = 'all' | 'retake' | 'duplicate' | 'error' | 'done';
 type LedgerBalanceFilter = 'all' | 'needed' | 'complete';
 
 export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
@@ -75,9 +90,12 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   onModeChange,
   targetPerClass,
   onTargetPerClassChange,
+  lockedPlantCrop,
+  onLockPlantCrop,
   samples,
   retakeItems,
   onAddSample,
+  onUpdateSample,
   onAddRetakeItem,
   onRemoveRetakeItem,
   onClearRetakes,
@@ -101,6 +119,11 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     confidence: number;
   } | null>(null);
 
+  const [isScanningPlant, setIsScanningPlant] = useState(false);
+  const [autoScoutPlant, setAutoScoutPlant] = useState(false);
+  const [plantScanHint, setPlantScanHint] = useState<string | null>(null);
+  const [isCroppingLatest, setIsCroppingLatest] = useState(false);
+
   const [uploadQueue, setUploadQueue] = useState<QueueItem[]>([]);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [queueDisplayLimit, setQueueDisplayLimit] = useState(40);
@@ -117,8 +140,10 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const plantUploadInputRef = useRef<HTMLInputElement | null>(null);
   const replaceRetakeInputRef = useRef<HTMLInputElement | null>(null);
   const pendingReplaceIdRef = useRef<string | null>(null);
+  const autoScoutBusyRef = useRef(false);
   const batchControlRef = useRef<{ paused: boolean; cancelled: boolean }>({
     paused: false,
     cancelled: false,
@@ -127,6 +152,14 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   const scopeSummary = useMemo(() => formatTaxonomySummary(scope), [scope]);
   const liveCounts = useMemo(() => computeLiveClassCounts(samples, scope), [samples, scope]);
   const latestSample = samples[0] ?? null;
+  const lockedCropMeta = useMemo(
+    () => (lockedPlantCrop ? getCropById(lockedPlantCrop) ?? null : null),
+    [lockedPlantCrop]
+  );
+  const existingHashes = useMemo(
+    () => samples.map((s) => s.perceptualHash).filter((h): h is string => Boolean(h)),
+    [samples]
+  );
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -202,11 +235,92 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     }
   };
 
+  const identifyPlantCropFromPrep = useCallback(
+    async (prep: PreparedImageResult, silentOnMiss = false): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/identify-crop-plant', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ imageDataUrl: prep.dataUrl, scope }),
+        });
+        const payload = await res.json();
+        if (!res.ok) {
+          throw new Error(payload.error || 'Whole-plant identification failed');
+        }
+        if (payload.canIdentify && payload.cropId) {
+          onLockPlantCrop(String(payload.cropId));
+          setPlantScanHint(
+            `Plant Locked: ${payload.cropLabel} (${payload.confidence}%) — ${payload.plantTraits}`
+          );
+          setAutoScoutPlant(false);
+          return true;
+        }
+        if (!silentOnMiss) {
+          setPlantScanHint(
+            payload.rejectionReason || 'Plant crop still unclear — frame stems, canopy, or flowers cleanly.'
+          );
+        }
+        return false;
+      } catch (err) {
+        if (!silentOnMiss) {
+          setClassifyError(err instanceof Error ? err.message : 'Plant scan failed');
+        }
+        return false;
+      }
+    },
+    [onLockPlantCrop, scope]
+  );
+
+  useEffect(() => {
+    if (!cameraActive || !autoScoutPlant || lockedPlantCrop) return;
+    const timer = setInterval(async () => {
+      if (autoScoutBusyRef.current || !videoRef.current) return;
+      const frame = captureVideoFrame(videoRef.current, 768, 0.78);
+      if (!frame) return;
+      autoScoutBusyRef.current = true;
+      try {
+        await identifyPlantCropFromPrep(frame, true);
+      } finally {
+        autoScoutBusyRef.current = false;
+      }
+    }, 1450);
+    return () => clearInterval(timer);
+  }, [autoScoutPlant, cameraActive, identifyPlantCropFromPrep, lockedPlantCrop]);
+
+  const handleScanWholePlantButton = async () => {
+    if (!videoRef.current || isScanningPlant || isClassifying) return;
+    const prep = captureVideoFrame(videoRef.current, 896, 0.84);
+    if (!prep) {
+      setClassifyError('Camera frame not ready yet.');
+      return;
+    }
+    setIsScanningPlant(true);
+    setClassifyError(null);
+    try {
+      await identifyPlantCropFromPrep(prep, false);
+    } finally {
+      setIsScanningPlant(false);
+    }
+  };
+
+  const handlePlantOverviewFile = async (file: File) => {
+    setIsScanningPlant(true);
+    setClassifyError(null);
+    try {
+      const prep = await prepareImageFile(file, 896, 0.84);
+      await identifyPlantCropFromPrep(prep, false);
+    } catch (err) {
+      setClassifyError(err instanceof Error ? err.message : 'Failed to scan whole-plant photo');
+    } finally {
+      setIsScanningPlant(false);
+    }
+  };
+
   const recordPayloadOutcome = useCallback(
     (
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       payload: any,
-      dataUrl: string,
+      prep: PreparedImageResult,
       filename: string,
       source: 'camera' | 'upload',
       showToast: boolean
@@ -220,7 +334,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         const retakeItem: RetakePhotoItem = {
           id: `retake_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           filename,
-          dataUrl,
+          dataUrl: prep.dataUrl,
           capturedAt: Date.now(),
           source,
           issueCode,
@@ -229,7 +343,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
             'Photo quality or visibility prevented safe identification.',
           retakeTip:
             String(payload.retakeTip || payload.careAction || '').trim() ||
-            'Retake clearly in even daylight with the leaf centered and in sharp focus.',
+            'Retake clearly in even daylight with the primary leaf centered and in sharp focus.',
         };
         onAddRetakeItem(retakeItem);
         return { outcome: 'retake', retakeItem };
@@ -239,7 +353,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       const sample: CapturedLeafSample = {
         id,
         filename: `${payload.cropId}_${payload.diseaseId}_${id.slice(-6)}.jpg`,
-        dataUrl,
+        dataUrl: prep.dataUrl,
         capturedAt: Date.now(),
         source,
         cropId: payload.cropId,
@@ -256,6 +370,12 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         careAction: payload.careAction,
         topCandidates: payload.topCandidates || [],
         verifiedByUser: false,
+        perceptualHash: prep.perceptualHash,
+        originalWidth: prep.originalWidth,
+        originalHeight: prep.originalHeight,
+        subjectBox: payload.subjectBox,
+        backgroundIgnored: payload.backgroundIgnored,
+        journalAudit: payload.journalAudit,
       };
 
       onAddSample(sample);
@@ -283,7 +403,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
 
   const classifyAndRecord = useCallback(
     async (
-      dataUrl: string,
+      prep: PreparedImageResult,
       filename: string,
       source: 'camera' | 'upload'
     ): Promise<
@@ -294,31 +414,38 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          imageDataUrl: dataUrl,
+          imageDataUrl: prep.dataUrl,
           scope,
           mode,
+          originalWidth: prep.originalWidth,
+          originalHeight: prep.originalHeight,
+          filename,
         }),
       });
       const payload = await res.json();
       if (!res.ok) {
         throw new Error(payload.error || `Classification failed (HTTP ${res.status})`);
       }
-      return recordPayloadOutcome(payload, dataUrl, filename, source, true);
+      return recordPayloadOutcome(payload, prep, filename, source, true);
     },
     [mode, recordPayloadOutcome, scope]
   );
 
   const handleCameraShutter = async () => {
     if (!videoRef.current || isClassifying) return;
-    const dataUrl = captureVideoFrame(videoRef.current);
-    if (!dataUrl) {
+    const prep = captureVideoFrame(videoRef.current);
+    if (!prep) {
       setClassifyError('Camera frame not ready yet. Wait a moment and try again.');
+      return;
+    }
+    if (findDuplicateHash(prep.perceptualHash, existingHashes, 4)) {
+      setClassifyError('Duplicate leaf skipped — identical frame already saved in this session.');
       return;
     }
     setIsClassifying(true);
     setClassifyError(null);
     try {
-      const result = await classifyAndRecord(dataUrl, `capture_${Date.now()}.jpg`, 'camera');
+      const result = await classifyAndRecord(prep, `capture_${Date.now()}.jpg`, 'camera');
       if (result.outcome === 'retake') {
         setClassifyError(
           `Retake Needed (${QUALITY_ISSUE_LABELS[result.retakeItem.issueCode]}): ${result.retakeItem.reason}`
@@ -328,6 +455,31 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       setClassifyError(err instanceof Error ? err.message : 'Capture classification failed');
     } finally {
       setIsClassifying(false);
+    }
+  };
+
+  const handleCropFrontLeafLatest = async () => {
+    if (!latestSample?.subjectBox || isCroppingLatest) return;
+    setIsCroppingLatest(true);
+    try {
+      const cropped = await cropDataUrlToSubjectBox(latestSample.dataUrl, latestSample.subjectBox);
+      onUpdateSample(latestSample.id, {
+        dataUrl: cropped.dataUrl,
+        perceptualHash: cropped.perceptualHash,
+        originalWidth: cropped.originalWidth,
+        originalHeight: cropped.originalHeight,
+        subjectBox: undefined,
+        verifiedByUser: true,
+        journalAudit: {
+          status: 'publication_ready',
+          issues: [],
+          summary: 'Cropped to primary foreground leaf (corner clutter/watermarks removed).',
+        },
+      });
+    } catch (err) {
+      setClassifyError(err instanceof Error ? err.message : 'Failed to crop foreground leaf');
+    } finally {
+      setIsCroppingLatest(false);
     }
   };
 
@@ -353,10 +505,10 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setUploadQueue(items);
     setIsClassifying(true);
 
+    // Perceptual hash set seeded with already-saved samples so re-uploaded identical photos are skipped automatically
+    const seenHashes = new Set<string>(existingHashes);
     let cooldownUntil = 0;
 
-    // For 1-2 photos, use /api/classify directly; for 3-2000 photos, chunk 5 images per Gemini API call
-    // across 3 parallel workers (= up to 15 photos processed simultaneously per round).
     if (items.length <= 2) {
       for (const item of items) {
         if (batchControlRef.current.cancelled) break;
@@ -372,8 +524,25 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         );
 
         try {
-          const dataUrl = await prepareImageFile(file);
-          const result = await classifyAndRecord(dataUrl, file.name, 'upload');
+          const prep = await prepareImageFile(file);
+          if (findDuplicateHash(prep.perceptualHash, seenHashes, 4)) {
+            setUploadQueue((prev) =>
+              prev.map((q) =>
+                q.id === item.id
+                  ? {
+                      ...q,
+                      status: 'duplicate',
+                      error: 'Duplicate or near-identical leaf already counted',
+                      file: undefined,
+                    }
+                  : q
+              )
+            );
+            continue;
+          }
+          if (prep.perceptualHash) seenHashes.add(prep.perceptualHash);
+
+          const result = await classifyAndRecord(prep, file.name, 'upload');
           if (result.outcome === 'retake') {
             setUploadQueue((prev) =>
               prev.map((q) =>
@@ -401,134 +570,189 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         }
       }
     } else {
-      const chunkSize = mode === 'precision' ? 4 : 5;
+      // Chunk into 6 items per request sequentially; server isolates each image in staggered parallel workers
+      const chunkSize = mode === 'precision' ? 5 : 6;
       const chunks: QueueItem[][] = [];
       for (let i = 0; i < items.length; i += chunkSize) {
         chunks.push(items.slice(i, i + chunkSize));
       }
 
-      let nextChunkIdx = 0;
-      const workerCount = Math.min(3, chunks.length);
+      const retryCounts = new Map<string, number>();
+      let cIdx = 0;
 
-      const runChunkWorker = async () => {
-        while (!batchControlRef.current.cancelled) {
-          while (batchControlRef.current.paused && !batchControlRef.current.cancelled) {
-            await new Promise((r) => setTimeout(r, 250));
-          }
-          if (batchControlRef.current.cancelled) break;
+      while (cIdx < chunks.length && !batchControlRef.current.cancelled) {
+        while (batchControlRef.current.paused && !batchControlRef.current.cancelled) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (batchControlRef.current.cancelled) break;
 
-          const now = Date.now();
-          if (cooldownUntil > now) {
-            await new Promise((r) => setTimeout(r, cooldownUntil - now));
-          }
+        const now = Date.now();
+        if (cooldownUntil > now) {
+          await new Promise((r) => setTimeout(r, cooldownUntil - now));
+        }
 
-          const cIdx = nextChunkIdx++;
-          if (cIdx >= chunks.length) break;
-          const chunk = chunks[cIdx];
-          const chunkIds = new Set(chunk.map((c) => c.id));
+        const chunk = chunks[cIdx++];
+        const chunkIds = new Set(chunk.map((c) => c.id));
 
-          setUploadQueue((prev) =>
-            prev.map((q) => (chunkIds.has(q.id) ? { ...q, status: 'processing', error: undefined } : q))
-          );
+        setUploadQueue((prev) =>
+          prev.map((q) => (chunkIds.has(q.id) ? { ...q, status: 'processing', error: undefined } : q))
+        );
 
-          const prepared: Array<{ id: string; filename: string; dataUrl: string }> = [];
-          const prepFailures = new Map<string, string>();
+        const prepared: Array<{ id: string; filename: string; prep: PreparedImageResult; item: QueueItem }> = [];
+        const prepFailures = new Map<string, string>();
+        const dupIds = new Set<string>();
 
-          for (const item of chunk) {
-            if (!item.file) continue;
-            try {
-              const dataUrl = await prepareImageFile(item.file);
-              prepared.push({ id: item.id, filename: item.filename, dataUrl });
-            } catch (err) {
-              prepFailures.set(item.id, err instanceof Error ? err.message : 'Failed to read image');
-            }
-          }
-
-          if (prepFailures.size > 0) {
-            setUploadQueue((prev) =>
-              prev.map((q) =>
-                prepFailures.has(q.id)
-                  ? { ...q, status: 'error', error: prepFailures.get(q.id) }
-                  : q
-              )
-            );
-          }
-
-          if (prepared.length === 0) continue;
-
+        for (const item of chunk) {
+          if (!item.file) continue;
           try {
-            const res = await fetch('/api/classify-batch', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                items: prepared.map((p) => ({ id: p.id, imageDataUrl: p.dataUrl })),
-                scope,
-                mode,
-              }),
-            });
-            const payload = await res.json();
-            if (!res.ok) {
-              throw new Error(payload.error || `Batch chunk failed (HTTP ${res.status})`);
+            const prep = await prepareImageFile(item.file);
+            if (findDuplicateHash(prep.perceptualHash, seenHashes, 4)) {
+              dupIds.add(item.id);
+            } else {
+              if (prep.perceptualHash) seenHashes.add(prep.perceptualHash);
+              prepared.push({ id: item.id, filename: item.filename, prep, item });
             }
+          } catch (err) {
+            prepFailures.set(item.id, err instanceof Error ? err.message : 'Failed to read image');
+          }
+        }
 
-            const byId = new Map<string, { dataUrl: string; filename: string }>();
-            for (const p of prepared) {
-              byId.set(p.id, { dataUrl: p.dataUrl, filename: p.filename });
-            }
-
-            const updates = new Map<string, Partial<QueueItem>>();
-            const resultsArr = Array.isArray(payload.results) ? payload.results : [];
-            for (const row of resultsArr) {
-              const meta = byId.get(String(row.id));
-              if (!meta) continue;
-              if (row.error || !row.result) {
-                updates.set(String(row.id), {
-                  status: 'error',
-                  error: String(row.error || 'Omitted in batch response'),
-                });
-                continue;
-              }
-              const outcome = recordPayloadOutcome(
-                row.result,
-                meta.dataUrl,
-                meta.filename,
-                'upload',
-                resultsArr.indexOf(row) === resultsArr.length - 1
-              );
-              if (outcome.outcome === 'retake') {
-                updates.set(String(row.id), {
-                  status: 'retake',
-                  issueCode: outcome.retakeItem.issueCode,
-                  error: outcome.retakeItem.reason,
+        if (dupIds.size > 0 || prepFailures.size > 0) {
+          setUploadQueue((prev) =>
+            prev.map((q) => {
+              if (dupIds.has(q.id)) {
+                return {
+                  ...q,
+                  status: 'duplicate',
+                  error: 'Duplicate or near-identical leaf already counted',
                   file: undefined,
+                };
+              }
+              if (prepFailures.has(q.id)) {
+                return { ...q, status: 'error', error: prepFailures.get(q.id) };
+              }
+              return q;
+            })
+          );
+        }
+
+        if (prepared.length === 0) continue;
+
+        try {
+          const res = await fetch('/api/classify-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: prepared.map((p) => ({
+                id: p.id,
+                imageDataUrl: p.prep.dataUrl,
+                originalWidth: p.prep.originalWidth,
+                originalHeight: p.prep.originalHeight,
+                filename: p.filename,
+              })),
+              scope,
+              mode,
+            }),
+          });
+          const payload = await res.json();
+          if (!res.ok) {
+            throw new Error(payload.error || `Batch chunk failed (HTTP ${res.status})`);
+          }
+
+          const byId = new Map<string, { prep: PreparedImageResult; filename: string; item: QueueItem }>();
+          for (const p of prepared) {
+            byId.set(p.id, { prep: p.prep, filename: p.filename, item: p.item });
+          }
+
+          const updates = new Map<string, Partial<QueueItem>>();
+          const transientRequeue: QueueItem[] = [];
+          const resultsArr = Array.isArray(payload.results) ? payload.results : [];
+          for (const row of resultsArr) {
+            const meta = byId.get(String(row.id));
+            if (!meta) continue;
+            if (row.error || !row.result) {
+              const errMsg = String(row.error || 'Omitted in batch response');
+              const tries = retryCounts.get(meta.item.id) ?? 0;
+              if (/503|429|demand|quota|rate limit/i.test(errMsg) && tries < 2) {
+                retryCounts.set(meta.item.id, tries + 1);
+                transientRequeue.push(meta.item);
+                updates.set(String(row.id), {
+                  status: 'queued',
+                  error: 'Rate-limit pause — auto-retrying cleanly',
                 });
               } else {
-                updates.set(String(row.id), { status: 'done', file: undefined });
+                updates.set(String(row.id), {
+                  status: 'error',
+                  error: errMsg,
+                });
               }
+              continue;
             }
-
-            setUploadQueue((prev) =>
-              prev.map((q) => {
-                const u = updates.get(q.id);
-                return u ? { ...q, ...u } : q;
-              })
+            const outcome = recordPayloadOutcome(
+              row.result,
+              meta.prep,
+              meta.filename,
+              'upload',
+              resultsArr.indexOf(row) === resultsArr.length - 1
             );
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Batch request failed';
-            if (/503|429|demand|quota|rate limit/i.test(msg)) {
-              cooldownUntil = Date.now() + 2000;
+            if (outcome.outcome === 'retake') {
+              updates.set(String(row.id), {
+                status: 'retake',
+                issueCode: outcome.retakeItem.issueCode,
+                error: outcome.retakeItem.reason,
+                file: undefined,
+              });
+            } else {
+              updates.set(String(row.id), { status: 'done', file: undefined });
             }
-            const prepIds = new Set(prepared.map((p) => p.id));
-            setUploadQueue((prev) =>
-              prev.map((q) => (prepIds.has(q.id) ? { ...q, status: 'error', error: msg } : q))
-            );
           }
 
-          await new Promise((r) => setTimeout(r, 80));
-        }
-      };
+          if (transientRequeue.length > 0) {
+            cooldownUntil = Date.now() + 5500;
+            for (let i = 0; i < transientRequeue.length; i += chunkSize) {
+              chunks.push(transientRequeue.slice(i, i + chunkSize));
+            }
+          }
 
-      await Promise.all(Array.from({ length: workerCount }, () => runChunkWorker()));
+          setUploadQueue((prev) =>
+            prev.map((q) => {
+              const u = updates.get(q.id);
+              return u ? { ...q, ...u } : q;
+            })
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Batch request failed';
+          const retryable = /503|429|demand|quota|rate limit/i.test(msg);
+          if (retryable) {
+            cooldownUntil = Date.now() + 5500;
+            const retryChunk: QueueItem[] = [];
+            for (const p of prepared) {
+              const tries = retryCounts.get(p.id) ?? 0;
+              if (tries < 2) {
+                retryCounts.set(p.id, tries + 1);
+                retryChunk.push(p.item);
+              }
+            }
+            if (retryChunk.length > 0) {
+              chunks.push(retryChunk);
+            }
+          }
+          const prepIds = new Set(prepared.map((p) => p.id));
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              prepIds.has(q.id)
+                ? {
+                    ...q,
+                    status: retryable && (retryCounts.get(q.id) ?? 0) <= 2 ? 'queued' : 'error',
+                    error: retryable ? 'Rate-limit pause — auto-retrying cleanly' : msg,
+                  }
+                : q
+            )
+          );
+        }
+
+        await new Promise((r) => setTimeout(r, 120));
+      }
     }
 
     if (batchControlRef.current.cancelled) {
@@ -570,8 +794,8 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
     setReplacingRetakeId(retakeId);
     setClassifyError(null);
     try {
-      const dataUrl = await prepareImageFile(file);
-      const res = await classifyAndRecord(dataUrl, file.name, 'upload');
+      const prep = await prepareImageFile(file);
+      const res = await classifyAndRecord(prep, file.name, 'upload');
       if (res.outcome === 'sorted') {
         onRemoveRetakeItem(retakeId);
       } else {
@@ -646,6 +870,9 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
         careAction: payload.careAction,
         topCandidates: payload.topCandidates || [],
         verifiedByUser: false,
+        subjectBox: payload.subjectBox,
+        backgroundIgnored: payload.backgroundIgnored,
+        journalAudit: payload.journalAudit,
       };
       onAddSample(sample);
       const key = makeClassKey(sample.cropId, sample.diseaseId);
@@ -696,18 +923,20 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
   const queueStats = useMemo(() => {
     let done = 0;
     let retake = 0;
+    let duplicate = 0;
     let error = 0;
     let processing = 0;
     let queued = 0;
     for (const item of uploadQueue) {
       if (item.status === 'done') done++;
       else if (item.status === 'retake') retake++;
+      else if (item.status === 'duplicate') duplicate++;
       else if (item.status === 'error') error++;
       else if (item.status === 'processing') processing++;
       else queued++;
     }
     const total = uploadQueue.length;
-    const completed = done + retake + error;
+    const completed = done + retake + duplicate + error;
     const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
     let rateLabel = '';
     if (batchStartedAt && completed >= 2 && isClassifying) {
@@ -718,7 +947,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
       const secs = remainingSec % 60;
       rateLabel = `${perSec.toFixed(1)}/s · ~${mins > 0 ? `${mins}m ` : ''}${secs}s left`;
     }
-    return { total, completed, done, retake, error, processing, queued, pct, rateLabel };
+    return { total, completed, done, retake, duplicate, error, processing, queued, pct, rateLabel };
   }, [batchStartedAt, isClassifying, uploadQueue]);
 
   const filteredQueueItems = useMemo(() => {
@@ -907,26 +1136,48 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                 />
 
                 {/* Top Real-Time HUD Overlay right inside the camera viewfinder */}
-                <div className="relative z-10 pointer-events-none bg-gradient-to-b from-black/80 via-black/45 to-transparent p-3 text-white">
+                <div className="relative z-10 pointer-events-none bg-gradient-to-b from-black/80 via-black/45 to-transparent p-3 text-white space-y-2">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="font-medium truncate">
-                      {scope === 'rice_9'
-                        ? 'Rice · 9 Classes'
-                        : scope.startsWith('crop:')
-                        ? `${getCropById(scope.slice(5))?.label ?? scope} Lock`
-                        : `${scopeSummary.cropCount} Crops · ${scopeSummary.classCount} Classes`}
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      {lockedCropMeta ? (
+                        <div className="pointer-events-auto inline-flex items-center gap-1.5 rounded-md bg-emerald-950/90 border border-emerald-400/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-100">
+                          <Lock className="h-3 w-3 text-emerald-300 shrink-0" aria-hidden="true" />
+                          <span className="truncate">Plant Lock: {lockedCropMeta.label} · Saved</span>
+                          <button
+                            type="button"
+                            onClick={() => onLockPlantCrop(null)}
+                            aria-label="Unlock saved plant crop"
+                            className="ml-1 inline-flex items-center gap-0.5 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-white/20"
+                          >
+                            <Unlock className="h-2.5 w-2.5" aria-hidden="true" />
+                            <span>Unlock</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="font-medium truncate">
+                          {scope === 'rice_9'
+                            ? 'Rice · 9 Classes'
+                            : scope.startsWith('crop:')
+                            ? `${getCropById(scope.slice(5))?.label ?? scope} Lock`
+                            : `${scopeSummary.cropCount} Crops · ${scopeSummary.classCount} Classes`}
+                        </span>
+                      )}
                     </div>
                     <div className="font-mono text-emerald-300 font-semibold shrink-0">
                       Session: {liveCounts.totalSamples}
                     </div>
                   </div>
                   {/* Live per-class counts & target quotas visible right on camera screen */}
-                  <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-200">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-200">
                     {topActiveHudClasses.map((entry) => {
                       const isDone = entry.count >= targetPerClass;
+                      const hudLabel =
+                        scope === 'rice_9' || scope.startsWith('crop:')
+                          ? entry.diseaseId
+                          : `${entry.cropId}/${entry.diseaseId}`;
                       return (
                         <div key={entry.key} className="flex items-center justify-between gap-1 truncate">
-                          <span className="truncate opacity-90">{entry.diseaseId}</span>
+                          <span className="truncate opacity-90">{hudLabel}</span>
                           <span className={`font-semibold shrink-0 ${isDone ? 'text-amber-300' : 'text-emerald-300'}`}>
                             {entry.count}/{targetPerClass}{isDone ? ' ✓' : ''}
                           </span>
@@ -935,6 +1186,21 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                     })}
                   </div>
                 </div>
+
+                {/* Whole-Plant Pre-Scan Hint / Lock Notification */}
+                {plantScanHint && (
+                  <div className="relative z-10 mx-3 flex items-center justify-between gap-2 rounded-md bg-slate-950/90 border border-emerald-500/40 px-3 py-1.5 text-[11px] text-emerald-100">
+                    <span className="truncate">{plantScanHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPlantScanHint(null)}
+                      aria-label="Dismiss plant lock message"
+                      className="text-slate-400 hover:text-white shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Live classification feedback banner after shutter press */}
                 {lastCaptureToast && (
@@ -969,7 +1235,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                       Field Camera Viewfinder
                     </h2>
                     <p className="mt-1.5 max-w-md text-xs text-slate-300 leading-relaxed">
-                      Start your Pixel 7 Pro or device camera to classify leaves on capture and see real-time counts per disease class right inside the viewfinder.
+                      Pan over the whole plant to lock crop memory first, then tap Capture on individual leaves to inspect diseases and track class quotas live.
                     </p>
                     {cameraError && (
                       <p className="mt-3 max-w-md text-xs text-amber-300 bg-amber-950/70 border border-amber-700/50 rounded-md px-3 py-2">
@@ -999,28 +1265,54 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
 
                 {/* Bottom Camera Controls when active */}
                 {cameraActive && (
-                  <div className="relative z-10 flex items-center justify-between gap-3 bg-gradient-to-t from-black/85 via-black/50 to-transparent p-3">
-                    <div className="flex items-center gap-2">
+                  <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/55 to-transparent p-3">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
                         aria-label="Switch camera lens"
-                        className="inline-flex items-center justify-center rounded-lg bg-black/60 border border-white/20 text-white h-11 w-11 hover:bg-black/80"
+                        className="inline-flex items-center justify-center rounded-lg bg-black/60 border border-white/20 text-white h-10 w-10 hover:bg-black/80"
                       >
-                        <FlipHorizontal2 className="h-5 w-5" aria-hidden="true" />
+                        <FlipHorizontal2 className="h-4 w-4" aria-hidden="true" />
                       </button>
                       {torchSupported && (
                         <button
                           type="button"
                           onClick={toggleTorch}
                           aria-label={torchOn ? 'Turn off flashlight' : 'Turn on flashlight'}
-                          className={`inline-flex items-center justify-center rounded-lg border h-11 w-11 ${
+                          className={`inline-flex items-center justify-center rounded-lg border h-10 w-10 ${
                             torchOn
                               ? 'bg-amber-500 border-amber-400 text-slate-950'
                               : 'bg-black/60 border-white/20 text-white'
                           }`}
                         >
-                          <Zap className="h-5 w-5" aria-hidden="true" />
+                          <Zap className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isScanningPlant || isClassifying}
+                        onClick={handleScanWholePlantButton}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-black/65 border border-emerald-400/50 px-2.5 h-10 text-xs font-semibold text-emerald-200 hover:bg-black/85 disabled:opacity-60"
+                      >
+                        {isScanningPlant ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                        <span>Scan Plant</span>
+                      </button>
+                      {!lockedPlantCrop && (
+                        <button
+                          type="button"
+                          onClick={() => setAutoScoutPlant((v) => !v)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 h-10 text-xs font-semibold transition-colors ${
+                            autoScoutPlant
+                              ? 'bg-emerald-600 border-emerald-400 text-white'
+                              : 'bg-black/60 border-white/20 text-slate-200 hover:bg-black/80'
+                          }`}
+                        >
+                          <span>{autoScoutPlant ? 'Scouting…' : 'Auto Scout'}</span>
                         </button>
                       )}
                     </div>
@@ -1029,7 +1321,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                       type="button"
                       disabled={isClassifying}
                       onClick={handleCameraShutter}
-                      className="inline-flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-bold text-slate-950 shadow-md hover:bg-emerald-50 active:scale-95 transition-transform disabled:opacity-60 min-h-[48px]"
+                      className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-bold text-slate-950 shadow-md hover:bg-emerald-50 active:scale-95 transition-transform disabled:opacity-60 min-h-[46px]"
                     >
                       {isClassifying ? (
                         <>
@@ -1047,7 +1339,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={stopCamera}
-                      className="rounded-lg bg-black/60 border border-white/20 px-3 py-2 text-xs font-medium text-white hover:bg-black/80 min-h-[44px]"
+                      className="rounded-lg bg-black/60 border border-white/20 px-3 py-2 text-xs font-medium text-white hover:bg-black/80 min-h-[40px]"
                     >
                       Stop
                     </button>
@@ -1060,6 +1352,71 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           {/* Batch Upload Stage */}
           {inputTab === 'upload' && (
             <div className="p-4 space-y-4">
+              {/* Whole-Plant Crop Lock Strip for Upload Workflow */}
+              <input
+                ref={plantUploadInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handlePlantOverviewFile(file);
+                  e.target.value = '';
+                }}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Lock className={`h-3.5 w-3.5 shrink-0 ${lockedCropMeta ? 'text-emerald-700' : 'text-slate-400'}`} aria-hidden="true" />
+                  {lockedCropMeta ? (
+                    <span className="font-medium text-slate-900 truncate">
+                      Plant Lock Saved: <strong>{lockedCropMeta.label}</strong> ({lockedCropMeta.classes.length} classes)
+                    </span>
+                  ) : (
+                    <span className="text-slate-600">
+                      Lock crop memory from a whole-plant photo before uploading close-up leaves.
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isScanningPlant || isClassifying}
+                    onClick={() => plantUploadInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-60 min-h-[34px]"
+                  >
+                    {isScanningPlant ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-700" aria-hidden="true" />
+                    ) : (
+                      <ScanSearch className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    )}
+                    <span>{isScanningPlant ? 'Scanning Plant…' : 'Scan Whole Plant Photo'}</span>
+                  </button>
+                  {lockedCropMeta && (
+                    <button
+                      type="button"
+                      onClick={() => onLockPlantCrop(null)}
+                      className="rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+                    >
+                      Unlock
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {plantScanHint && (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                  <span>{plantScanHint}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPlantScanHint(null)}
+                    aria-label="Dismiss plant scan note"
+                    className="text-emerald-700 hover:text-emerald-950"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               <input
                 ref={batchInputRef}
                 type="file"
@@ -1095,7 +1452,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                   Upload Single or Batch Leaf Photos
                 </h2>
                 <p className="mt-1 text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-                  Select 500–2,000+ leaf photos. Multi-image batching classifies 5 photos per request for rapid sorting, while blurred, sun-glared, or unclear shots go to Needs Retake without guessing.
+                  Select up to 1,000+ leaf photos. Duplicate leaves are skipped automatically, blurred or glared shots go to Needs Retake, and watermarked or cluttered photos are flagged for Journal Audit.
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                   <button
@@ -1126,6 +1483,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                       <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                         <span className="text-emerald-800">Sorted {queueStats.done}</span>
                         <span className="text-amber-700">Retake {queueStats.retake}</span>
+                        {queueStats.duplicate > 0 && <span className="text-slate-600">Dupes {queueStats.duplicate}</span>}
                         {queueStats.error > 0 && <span className="text-rose-700">Errors {queueStats.error}</span>}
                       </div>
                     </div>
@@ -1139,12 +1497,14 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {(['all', 'retake', 'error', 'done'] as QueueFilter[]).map((f) => {
+                        {(['all', 'retake', 'duplicate', 'error', 'done'] as QueueFilter[]).map((f) => {
                           const count =
                             f === 'all'
                               ? queueStats.total
                               : f === 'retake'
                               ? queueStats.retake
+                              : f === 'duplicate'
+                              ? queueStats.duplicate
                               : f === 'error'
                               ? queueStats.error
                               : queueStats.done;
@@ -1162,7 +1522,16 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                                   : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
                               }`}
                             >
-                              {f === 'all' ? 'All' : f === 'retake' ? 'Retake' : f === 'error' ? 'Errors' : 'Sorted'} ({count})
+                              {f === 'all'
+                                ? 'All'
+                                : f === 'retake'
+                                ? 'Retake'
+                                : f === 'duplicate'
+                                ? 'Dupes'
+                                : f === 'error'
+                                ? 'Errors'
+                                : 'Sorted'}{' '}
+                              ({count})
                             </button>
                           );
                         })}
@@ -1223,6 +1592,8 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                               ? 'text-emerald-700 shrink-0'
                               : item.status === 'retake'
                               ? 'text-amber-700 min-w-0'
+                              : item.status === 'duplicate'
+                              ? 'text-slate-500 min-w-0'
                               : item.status === 'error'
                               ? 'text-rose-700 min-w-0'
                               : item.status === 'processing'
@@ -1234,6 +1605,8 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                             ? 'Sorted'
                             : item.status === 'processing'
                             ? 'Analyzing…'
+                            : item.status === 'duplicate'
+                            ? 'Duplicate skipped'
                             : item.status === 'retake'
                             ? `Retake (${QUALITY_ISSUE_LABELS[item.issueCode || 'ambiguous_symptoms']}): ${item.error}`
                             : item.status === 'error'
@@ -1295,7 +1668,7 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                   </button>
                 </div>
                 <p className="text-xs text-slate-500">
-                  Fetches the image server-side, runs two-stage species &amp; disease recognition, increments the class counter, and stores the sample.
+                  Fetches the image server-side, runs foreground leaf lock + disease recognition, increments the class counter, and stores the sample.
                 </p>
               </form>
             </div>
@@ -1311,12 +1684,26 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
           {latestSample && (
             <div className="border-t border-slate-200 p-4 bg-slate-50/60 space-y-3">
               <div className="flex flex-col sm:flex-row gap-4 items-start">
-                <img
-                  src={latestSample.dataUrl}
-                  alt={`${latestSample.cropId} ${latestSample.diseaseId}`}
-                  referrerPolicy="no-referrer"
-                  className="h-24 w-28 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
-                />
+                <div className="relative h-24 w-28 rounded-lg overflow-hidden border border-slate-200 shrink-0 bg-slate-100">
+                  <img
+                    src={latestSample.dataUrl}
+                    alt={`${latestSample.cropId} ${latestSample.diseaseId}`}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-fill"
+                  />
+                  {latestSample.subjectBox && (
+                    <div
+                      title="Primary foreground leaf ROI"
+                      className="pointer-events-none absolute border-2 border-emerald-400 bg-emerald-400/10"
+                      style={{
+                        top: `${latestSample.subjectBox.ymin / 10}%`,
+                        left: `${latestSample.subjectBox.xmin / 10}%`,
+                        width: `${(latestSample.subjectBox.xmax - latestSample.subjectBox.xmin) / 10}%`,
+                        height: `${(latestSample.subjectBox.ymax - latestSample.subjectBox.ymin) / 10}%`,
+                      }}
+                    />
+                  )}
+                </div>
                 <div className="flex-1 min-w-0 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-sm font-bold text-slate-900">
@@ -1348,10 +1735,49 @@ export const CaptureWorkspace: React.FC<CaptureWorkspaceProps> = ({
                   <p className="text-xs text-slate-600">
                     <strong className="text-slate-800">Pathology:</strong> {latestSample.pathologyMarkers}
                   </p>
+                  {latestSample.backgroundIgnored && (
+                    <p className="text-xs text-slate-600">
+                      <strong className="text-slate-800">Background Ignored:</strong> {latestSample.backgroundIgnored}
+                    </p>
+                  )}
                   {latestSample.lookAlikeNotes && (
                     <p className="text-xs text-slate-600">
                       <strong className="text-slate-800">Look-Alike Check:</strong> {latestSample.lookAlikeNotes}
                     </p>
+                  )}
+
+                  {/* Journal Audit Banner & 1-Click Crop Front Leaf */}
+                  {(latestSample.subjectBox ||
+                    (latestSample.journalAudit?.status === 'needs_cleanup' && !latestSample.verifiedByUser)) && (
+                    <div className="pt-1.5 flex flex-wrap items-center justify-between gap-2">
+                      {latestSample.journalAudit?.status === 'needs_cleanup' && !latestSample.verifiedByUser ? (
+                        <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-800">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            Journal Flag:{' '}
+                            {latestSample.journalAudit.issues
+                              .map((code) => JOURNAL_DEFECT_LABELS[code])
+                              .join(', ')}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-emerald-800 font-medium">
+                          Foreground subject isolated
+                        </span>
+                      )}
+
+                      {latestSample.subjectBox && (
+                        <button
+                          type="button"
+                          disabled={isCroppingLatest}
+                          onClick={handleCropFrontLeafLatest}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-700 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-50 disabled:opacity-50"
+                        >
+                          <Crop className="h-3 w-3" aria-hidden="true" />
+                          <span>{isCroppingLatest ? 'Cropping…' : 'Crop Front Leaf'}</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

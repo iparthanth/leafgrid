@@ -273,3 +273,68 @@ test('computeClassBalanceSummary tracks completed vs remaining classes and crop 
   assert.equal(balance.cropBalances[0].completedClasses, 1);
   assert.equal(balance.cropBalances[0].isComplete, false);
 });
+
+import {
+  computeDHashFromGrayscale9x8,
+  findDuplicateHash,
+  hammingDistanceHex,
+  mergeJournalAudit,
+  normalizeConfidenceScore,
+  normalizeSubjectBox,
+} from './datasetLogic';
+
+test('normalizeConfidenceScore handles decimal 0..1 probabilities and integer 0..100 percentages cleanly', () => {
+  assert.equal(normalizeConfidenceScore(0.95), 95);
+  assert.equal(normalizeConfidenceScore(0.884), 88);
+  assert.equal(normalizeConfidenceScore(1), 100);
+  assert.equal(normalizeConfidenceScore(1, false), 1);
+  assert.equal(normalizeConfidenceScore(92), 92);
+  assert.equal(normalizeConfidenceScore(-5), 0);
+  assert.equal(normalizeConfidenceScore(140), 100);
+  assert.equal(normalizeConfidenceScore(null), 0);
+});
+
+test('normalizeSubjectBox validates and clamps normalized ROI coordinates', () => {
+  assert.deepEqual(
+    normalizeSubjectBox({ ymin: -10, xmin: 120.4, ymax: 890.6, xmax: 1050 }),
+    { ymin: 0, xmin: 120, ymax: 891, xmax: 1000 }
+  );
+  assert.equal(normalizeSubjectBox({ ymin: 100, xmin: 100, ymax: 110, xmax: 110 }), undefined); // too tiny
+});
+
+test('computeDHashFromGrayscale9x8 and findDuplicateHash detect exact and near-identical photos', () => {
+  const gradA = Array.from({ length: 72 }, (_, i) => (i % 9) * 28);
+  const gradB = gradA.map((v, idx) => (idx === 5 ? v + 2 : v)); // tiny compression perturbation
+  const gradDifferent = Array.from({ length: 72 }, (_, i) => (8 - (i % 9)) * 28);
+
+  const hashA = computeDHashFromGrayscale9x8(gradA);
+  const hashB = computeDHashFromGrayscale9x8(gradB);
+  const hashDiff = computeDHashFromGrayscale9x8(gradDifferent);
+
+  assert.equal(hashA.length, 16);
+  assert.ok(hammingDistanceHex(hashA, hashB) <= 2);
+  assert.ok(hammingDistanceHex(hashA, hashDiff) > 10);
+  assert.equal(findDuplicateHash(hashB, [hashA], 4), hashA);
+  assert.equal(findDuplicateHash(hashDiff, [hashA], 4), null);
+});
+
+test('mergeJournalAudit flags watermarks, background clutter, and low resolution cleanly', () => {
+  const clean = mergeJournalAudit({
+    aiIssues: [],
+    originalWidth: 1600,
+    originalHeight: 1200,
+  });
+  assert.equal(clean.status, 'publication_ready');
+  assert.equal(clean.issues.length, 0);
+
+  const flagged = mergeJournalAudit({
+    aiIssues: ['watermark_or_text', 'background_clutter'],
+    originalWidth: 480,
+    originalHeight: 640,
+  });
+  assert.equal(flagged.status, 'needs_cleanup');
+  assert.ok(flagged.issues.includes('watermark_or_text'));
+  assert.ok(flagged.issues.includes('background_clutter'));
+  assert.ok(flagged.issues.includes('low_resolution'));
+});
+

@@ -7,6 +7,34 @@ export interface CandidateMatch {
   rationale: string;
 }
 
+export interface SubjectBoundingBox {
+  ymin: number; // 0..1000 normalized
+  xmin: number; // 0..1000 normalized
+  ymax: number; // 0..1000 normalized
+  xmax: number; // 0..1000 normalized
+}
+
+export type JournalDefectCode =
+  | 'watermark_or_text'
+  | 'background_clutter'
+  | 'foreign_object'
+  | 'low_resolution'
+  | 'blur_or_glare';
+
+export const JOURNAL_DEFECT_LABELS: Record<JournalDefectCode, string> = {
+  watermark_or_text: 'Camera Watermark / Text Overlay',
+  background_clutter: 'Heavy Background Foliage Clutter',
+  foreign_object: 'Hand / Pot / Foreign Object in Frame',
+  low_resolution: 'Low Resolution (<600px) or Compression Artifact',
+  blur_or_glare: 'Soft Focus / Sunlight Glare / Lighting Defect',
+};
+
+export interface JournalAuditResult {
+  status: 'publication_ready' | 'needs_cleanup' | 'excluded';
+  issues: JournalDefectCode[];
+  summary: string;
+}
+
 export interface CapturedLeafSample {
   id: string;
   filename: string;
@@ -27,6 +55,12 @@ export interface CapturedLeafSample {
   careAction: string;
   topCandidates: CandidateMatch[];
   verifiedByUser: boolean;
+  perceptualHash?: string;
+  originalWidth?: number;
+  originalHeight?: number;
+  subjectBox?: SubjectBoundingBox;
+  backgroundIgnored?: string;
+  journalAudit?: JournalAuditResult;
 }
 
 export function isSampleNeedsReview(sample: Pick<CapturedLeafSample, 'confidence' | 'speciesConfidence' | 'needsReview' | 'verifiedByUser'>): boolean {
@@ -67,6 +101,127 @@ const VALID_ISSUE_CODES = new Set<QualityIssueCode>(Object.keys(QUALITY_ISSUE_LA
 export function normalizeQualityIssueCode(raw: unknown): QualityIssueCode {
   const s = String(raw || '').trim() as QualityIssueCode;
   return VALID_ISSUE_CODES.has(s) ? s : 'none';
+}
+
+export function normalizeConfidenceScore(raw: unknown, allowUnityAsHundred = true): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n > 0 && n < 1) {
+    return Math.max(0, Math.min(100, Math.round(n * 100)));
+  }
+  if (n === 1 && allowUnityAsHundred) {
+    return 100;
+  }
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+export function normalizeSubjectBox(raw: unknown): SubjectBoundingBox | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const ymin = Number(obj.ymin);
+  const xmin = Number(obj.xmin);
+  const ymax = Number(obj.ymax);
+  const xmax = Number(obj.xmax);
+  if (![ymin, xmin, ymax, xmax].every((v) => Number.isFinite(v))) return undefined;
+  const clamp = (v: number) => Math.max(0, Math.min(1000, Math.round(v)));
+  const cymin = clamp(ymin);
+  const cxmin = clamp(xmin);
+  const cymax = clamp(ymax);
+  const cxmax = clamp(xmax);
+  if (cymax - cymin < 40 || cxmax - cxmin < 40) return undefined;
+  return { ymin: cymin, xmin: cxmin, ymax: cymax, xmax: cxmax };
+}
+
+const VALID_JOURNAL_DEFECTS = new Set<JournalDefectCode>(
+  Object.keys(JOURNAL_DEFECT_LABELS) as JournalDefectCode[]
+);
+
+export function mergeJournalAudit(params: {
+  aiIssues?: unknown;
+  aiSummary?: string;
+  originalWidth?: number;
+  originalHeight?: number;
+  filename?: string;
+}): JournalAuditResult {
+  const issuesSet = new Set<JournalDefectCode>();
+  if (Array.isArray(params.aiIssues)) {
+    for (const raw of params.aiIssues) {
+      const code = String(raw || '').trim() as JournalDefectCode;
+      if (VALID_JOURNAL_DEFECTS.has(code)) {
+        issuesSet.add(code);
+      }
+    }
+  }
+  if (
+    typeof params.originalWidth === 'number' &&
+    typeof params.originalHeight === 'number' &&
+    Math.min(params.originalWidth, params.originalHeight) > 0 &&
+    Math.min(params.originalWidth, params.originalHeight) < 600
+  ) {
+    issuesSet.add('low_resolution');
+  }
+
+  const issues = Array.from(issuesSet);
+  if (issues.length === 0) {
+    return {
+      status: 'publication_ready',
+      issues: [],
+      summary: (params.aiSummary || '').trim() || 'Clean foreground leaf framing, sharp focus, and no visible watermarks.',
+    };
+  }
+  return {
+    status: 'needs_cleanup',
+    issues,
+    summary:
+      (params.aiSummary || '').trim() ||
+      issues.map((i) => JOURNAL_DEFECT_LABELS[i]).join('; '),
+  };
+}
+
+export function computeDHashFromGrayscale9x8(pixels: ArrayLike<number>): string {
+  if (pixels.length < 72) return '';
+  let hex = '';
+  for (let row = 0; row < 8; row++) {
+    let nibble = 0;
+    for (let col = 0; col < 8; col++) {
+      const left = pixels[row * 9 + col];
+      const right = pixels[row * 9 + col + 1];
+      const bit = left > right ? 1 : 0;
+      nibble = (nibble << 1) | bit;
+      if (col === 3 || col === 7) {
+        hex += nibble.toString(16);
+        nibble = 0;
+      }
+    }
+  }
+  return hex;
+}
+
+export function hammingDistanceHex(hexA: string, hexB: string): number {
+  if (!hexA || !hexB || hexA.length !== hexB.length) return 64;
+  let dist = 0;
+  for (let i = 0; i < hexA.length; i++) {
+    const x = parseInt(hexA[i], 16) ^ parseInt(hexB[i], 16);
+    if (Number.isNaN(x)) return 64;
+    // Popcount 4-bit nibble
+    dist += ((x >> 0) & 1) + ((x >> 1) & 1) + ((x >> 2) & 1) + ((x >> 3) & 1);
+  }
+  return dist;
+}
+
+export function findDuplicateHash(
+  candidateHash: string | undefined,
+  existingHashes: Iterable<string>,
+  maxHammingDistance = 4
+): string | null {
+  if (!candidateHash) return null;
+  for (const h of existingHashes) {
+    if (!h) continue;
+    if (h === candidateHash || hammingDistanceHex(candidateHash, h) <= maxHammingDistance) {
+      return h;
+    }
+  }
+  return null;
 }
 
 export interface RetakePhotoItem {
@@ -354,9 +509,14 @@ export function buildDatasetCsvManifest(samples: CapturedLeafSample[]): string {
     'folder_path',
     'crop_id',
     'crop_label',
+    'scientific_name',
     'disease_id',
     'disease_label',
     'confidence',
+    'original_resolution',
+    'journal_status',
+    'journal_issues',
+    'perceptual_hash',
     'verified_by_user',
     'source',
     'captured_at_iso',
@@ -375,14 +535,23 @@ export function buildDatasetCsvManifest(samples: CapturedLeafSample[]): string {
   const rows = samples.map((sample) => {
     const crop = getCropById(sample.cropId);
     const disease = getDiseaseById(sample.cropId, sample.diseaseId);
+    const resolution =
+      sample.originalWidth && sample.originalHeight
+        ? `${sample.originalWidth}x${sample.originalHeight}`
+        : '';
     return [
       escapeCsv(sample.id),
       escapeCsv(buildDatasetFolderPath(sample)),
       escapeCsv(sample.cropId),
       escapeCsv(crop?.label ?? sample.cropId),
+      escapeCsv(crop?.scientificName ?? ''),
       escapeCsv(sample.diseaseId),
       escapeCsv(disease?.label ?? sample.diseaseId),
       escapeCsv(sample.confidence),
+      escapeCsv(resolution),
+      escapeCsv(sample.journalAudit?.status ?? 'publication_ready'),
+      escapeCsv((sample.journalAudit?.issues ?? []).join(';')),
+      escapeCsv(sample.perceptualHash ?? ''),
       escapeCsv(sample.verifiedByUser),
       escapeCsv(sample.source),
       escapeCsv(new Date(sample.capturedAt).toISOString()),
