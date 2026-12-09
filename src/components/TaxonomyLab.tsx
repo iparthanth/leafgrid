@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Database,
   ExternalLink,
   FlaskConical,
   Globe,
@@ -10,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { CORE_33_CROPS, CROPS, CropDef } from '../data/taxonomy';
+import { getOpenDatasetsForCrop } from '../data/openDatasets';
 import { VERIFIED_WEB_BENCHMARK_CORPUS } from '../data/webBenchmarkCorpus';
 import {
   BenchmarkCaseResult,
@@ -50,6 +52,18 @@ export const TaxonomyLab: React.FC = () => {
   const [comparisonRows, setComparisonRows] = useState<BenchmarkComparisonRow[]>([]);
   const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
 
+  // Open Research Dataset (Hugging Face Project-AgML & PlantDoc) live fetcher
+  const [openDatasetLoading, setOpenDatasetLoading] = useState(false);
+  const [openDatasetData, setOpenDatasetData] = useState<{
+    cropId: string;
+    sourceTitle: string;
+    sourceUrl: string;
+    classes: string[];
+    totalRows?: number;
+    message?: string;
+    items: Array<{ label: string; diseaseId: string; imageUrl: string; title: string }>;
+  } | null>(null);
+
   const filteredCrops = useMemo(() => {
     const q = cropSearch.trim().toLowerCase();
     return CROPS.filter((c) => {
@@ -70,6 +84,11 @@ export const TaxonomyLab: React.FC = () => {
     [selectedCropId]
   );
 
+  const openDatasets = useMemo(
+    () => getOpenDatasetsForCrop(activeCrop.id),
+    [activeCrop.id]
+  );
+
   const totalCoreClasses = useMemo(
     () => CORE_33_CROPS.reduce((acc, c) => acc + c.classes.length, 0),
     []
@@ -78,6 +97,35 @@ export const TaxonomyLab: React.FC = () => {
     () => CROPS.reduce((acc, c) => acc + c.classes.length, 0),
     []
   );
+
+  const handleFetchOpenDataset = async (cropId: string, sourceId?: string) => {
+    setOpenDatasetLoading(true);
+    setResearchError(null);
+    try {
+      const res = await fetch('/api/open-datasets/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cropId, sourceId, limit: 8 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Open dataset fetch failed');
+      }
+      setOpenDatasetData({
+        cropId: data.cropId,
+        sourceTitle: data.activeSource?.title || cropId,
+        sourceUrl: data.activeSource?.url || '',
+        classes: data.classes || [],
+        totalRows: data.totalRows,
+        message: data.message,
+        items: data.items || [],
+      });
+    } catch (err) {
+      setResearchError(err instanceof Error ? err.message : 'Open dataset fetch failed');
+    } finally {
+      setOpenDatasetLoading(false);
+    }
+  };
 
   const handleResearchDisease = async (cropId: string, diseaseId: string, label: string) => {
     setResearchTarget(`${cropId}::${diseaseId}`);
@@ -353,7 +401,116 @@ export const TaxonomyLab: React.FC = () => {
                 <p className="text-slate-600 leading-relaxed">{activeCrop.distinguishingTraits}</p>
               </div>
             </div>
+
+            {openDatasets.length > 0 && (
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Database className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    <span>Open-Source Research Datasets Linked ({openDatasets.length})</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {openDatasets.map((d) => `${d.title} (${d.region})`).join(' · ')}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {openDatasets.map((src) => (
+                    <button
+                      key={src.id}
+                      type="button"
+                      disabled={openDatasetLoading}
+                      onClick={() => handleFetchOpenDataset(activeCrop.id, src.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                    >
+                      {openDatasetLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Database className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>Fetch {src.shortLabel || (src.provider === 'github_plantdoc' ? 'PlantDoc' : 'AgML Samples')}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
+
+          {openDatasetData && openDatasetData.cropId === activeCrop.id && (
+            <div className="border border-emerald-200 bg-emerald-50/30 rounded-xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    Public Research Dataset: {openDatasetData.sourceTitle}
+                  </h3>
+                  {openDatasetData.classes.length > 0 && (
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Classes: {openDatasetData.classes.join(', ')}
+                      {openDatasetData.totalRows ? ` · ${openDatasetData.totalRows.toLocaleString()} total images` : ''}
+                    </p>
+                  )}
+                </div>
+                {openDatasetData.sourceUrl && (
+                  <a
+                    href={openDatasetData.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-800 hover:underline shrink-0"
+                  >
+                    <span>Open Source Repo</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+
+              {openDatasetData.message && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  {openDatasetData.message}
+                </p>
+              )}
+
+              {openDatasetData.items.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {openDatasetData.items.map((item) => {
+                    const alreadyAdded = benchmarkInput.includes(item.imageUrl);
+                    return (
+                      <div key={item.imageUrl} className="border border-slate-200 bg-white rounded-lg p-2.5 flex items-center gap-3">
+                        <img
+                          src={item.imageUrl}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          className="h-14 w-14 rounded-md object-cover bg-slate-100 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="text-xs font-semibold text-slate-900 truncate">{item.label}</div>
+                          <div className="font-mono text-[11px] text-slate-500 truncate">
+                            {openDatasetData.cropId}/{item.diseaseId}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={alreadyAdded}
+                            onClick={() =>
+                              handleAppendWebCase(
+                                openDatasetData.cropId,
+                                item.diseaseId,
+                                item.imageUrl
+                              )
+                            }
+                            className={`text-[11px] font-semibold ${
+                              alreadyAdded
+                                ? 'text-slate-500 cursor-default'
+                                : 'text-emerald-800 hover:underline'
+                            }`}
+                          >
+                            {alreadyAdded ? 'Added to Benchmark Runner' : '+ Add to Benchmark Runner'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Disease Classes Table */}
           <div className="border border-slate-200 bg-white rounded-xl overflow-hidden">

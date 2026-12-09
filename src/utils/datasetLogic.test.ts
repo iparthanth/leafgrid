@@ -248,7 +248,7 @@ test('evaluateClassificationGate rejects blurry, sun-glared, low-confidence, or 
     isPlantLeaf: true,
     canIdentify: true,
     qualityIssueCode: 'none',
-    speciesConfidence: 70,
+    speciesConfidence: 72,
     diseaseConfidence: 89,
     matched: true,
   });
@@ -259,7 +259,7 @@ test('evaluateClassificationGate rejects blurry, sun-glared, low-confidence, or 
     isPlantLeaf: true,
     canIdentify: true,
     qualityIssueCode: 'none',
-    speciesConfidence: 64,
+    speciesConfidence: 68,
     diseaseConfidence: 90,
     matched: true,
   });
@@ -349,3 +349,17 @@ test('mergeJournalAudit flags watermarks, background clutter, and low resolution
   assert.ok(flagged.issues.includes('low_resolution'));
 });
 
+import { buildTrainingScriptPy, getOpenDatasetsForCrop, OPEN_CROP_DATASETS } from '../data/openDatasets';
+import { getCropById } from '../data/taxonomy';
+
+test('OPEN_CROP_DATASETS entries map to valid taxonomy crops and buildTrainingScriptPy generates valid script', () => {
+  const mappedCropIds = Object.keys(OPEN_CROP_DATASETS);
+  assert.ok(mappedCropIds.length >= 18);
+  for (const cropId of mappedCropIds) {
+    assert.ok(getCropById(cropId), `Missing crop in taxonomy: ${cropId}`);
+    assert.ok(getOpenDatasetsForCrop(cropId).length > 0);
+  }
+  const py = buildTrainingScriptPy();
+  assert.ok(py.includes('Project-AgML/Dhan-Shomadhan_rice_leaf_disease_classification'));
+  assert.ok(py.includes('convnext_small'));
+});

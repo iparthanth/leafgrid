@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getCropsForScope, getCropById, getDiseaseById } from './src/data/taxonomy';
+import { getOpenDatasetsForCrop } from './src/data/openDatasets';
 import {
   evaluateClassificationGate,
   JournalAuditResult,
@@ -194,11 +195,12 @@ Check the whole photo for defects that cause journal reviewers to reject dataset
 - "low_resolution": Noticeable pixelation, heavy JPEG blocking, or tiny cropped scale.
 - "blur_or_glare": Mild focus softness or specular sun highlights on part of the blade even if still classifiable.`;
 
-const FOREGROUND_LOCK_GUIDE = `FOREGROUND TARGETING & QUALITY RULES:
-1. If the photo shows one closest centered foreground leaf blade in front of cluttered canopy/weeds, diagnose ONLY that primary foreground leaf and state peripheral foliage ignored in backgroundIgnored. If the photo displays a clean specimen group or cluster of leaves from the SAME crop plant (e.g. multiple leaves on a vine/stem or rice tillers), evaluate the whole focal crop cluster for species anatomy rather than narrowing to one ambiguous partial fragment.
-2. CHECK SHARPNESS & EXPOSURE ON THE FOCAL LEAF: If the focal leaf blade has severe motion blur / out-of-focus softness (even if background grass is sharp) or blown-out sunlight glare hiding veins and lesion texture, set canIdentify=false / diagnosisCertain=false.
-3. NON-LEAF / FRUIT CHECK: If the centered subject is purely hanging fruits, gourds, stems, or soil without a leaf lamina to diagnose, set isPlantLeaf=false & qualityIssueCode="not_a_leaf".
-4. PALMATE OKRA vs SERRATED JUTE: When an elongated serrated blade is held upright by fingers, check near the petiole base: if radiating palmate lobes/ribs appear, classify as okra (not jute).`;
+const FOREGROUND_LOCK_GUIDE = `FOREGROUND TARGETING & QUALITY RULES (STRICT JOURNAL STANDARD):
+1. Target ONLY the single closest, centered primary foreground leaf blade inside subjectBox, and state any peripheral leaves, yellow corner leaves, weeds, stems, hands, or watermarks ignored in backgroundIgnored. (If multiple clean same-crop leaves form an obvious specimen without distracting background clutter, lock subjectBox onto the sharpest centered focal blade for disease inspection.)
+2. CHECK SHARPNESS & EXPOSURE STRICTLY INSIDE subjectBox (compare against background!): Even if background grass, rice panicles, soil, or trellis leaves are razor-sharp, if the primary foreground leaf blade inside subjectBox has soft/fuzzy/misfocused edges or motion blur, you MUST reject it (canIdentify=false / diagnosisCertain=false, qualityIssueCode="motion_blur"). NEVER classify a blurry foreground leaf!
+3. NON-LEAF / FRUIT CHECK: If the centered foreground subject is a hanging fruit/gourd, bamboo trellis, stem, or landscape horizon rather than a close-up leaf lamina, set isPlantLeaf=false & qualityIssueCode="not_a_leaf" (or "too_far_low_detail").
+4. Base pathology diagnosis STRICTLY on tissue INSIDE subjectBox while inspecting petiole attachment/base if needed to verify palmate vs simple attachment.
+5. PALMATE OKRA vs SERRATED JUTE: When an elongated serrated blade is held upright by fingers, check below/around the holding fingers: if radiating palmate lobes/ribs appear at the base, classify as okra — never confuse a held okra lobe with unlobed jute.`;
 
 const SPECIES_DISAMBIGUATION_RULES = `BOTANICAL LOOK-ALIKE DISAMBIGUATION RULES (CRITICAL):
 - CUCURBITS (inspect trichomes/hairs, margin teeth, and sinus depth closely):
@@ -272,7 +274,7 @@ const pass1SpeciesSchema = {
     },
     speciesConfidence: {
       type: Type.INTEGER,
-      description: 'Integer percentage 0 to 100 (e.g. 92, NEVER 0.92). Keep below 68 if key species traits are unclear.',
+      description: 'Integer percentage 0 to 100 (e.g. 92, NEVER 0.92). Keep below 72 if key species traits are unclear.',
     },
     lookAlikeNotes: {
       type: Type.STRING,
@@ -281,7 +283,7 @@ const pass1SpeciesSchema = {
     rejectionReason: {
       type: Type.STRING,
       description:
-        'If isPlantLeaf or canIdentify is false, describe the exact problem seen in the image.',
+        'If isPlantLeaf or canIdentify is false, describe the exact problem seen in the image (e.g., severe motion blur, blown-out direct sunlight glare washing out veins, landscape canopy shot too far).',
     },
     retakeTip: {
       type: Type.STRING,
@@ -290,7 +292,16 @@ const pass1SpeciesSchema = {
     subjectBox: subjectBoxSchema,
     backgroundIgnored: {
       type: Type.STRING,
-      description: 'Brief note of any background foliage, weeds, or watermarks outside the primary leaf.',
+      description: 'Brief note of any background leaves, grass/weeds, or corner watermarks deliberately ignored outside the primary foreground leaf.',
+    },
+    journalDefectCodes: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Applicable codes from: watermark_or_text, background_clutter, foreign_object, low_resolution, blur_or_glare.',
+    },
+    journalNotes: {
+      type: Type.STRING,
+      description: 'Short publication quality review note.',
     },
   },
   propertyOrdering: [
@@ -306,6 +317,8 @@ const pass1SpeciesSchema = {
     'retakeTip',
     'subjectBox',
     'backgroundIgnored',
+    'journalDefectCodes',
+    'journalNotes',
   ],
   required: [
     'isPlantLeaf',
@@ -320,6 +333,8 @@ const pass1SpeciesSchema = {
     'retakeTip',
     'subjectBox',
     'backgroundIgnored',
+    'journalDefectCodes',
+    'journalNotes',
   ],
 };
 
@@ -330,8 +345,8 @@ function buildPass1SpeciesPrompt(scope: string): string {
       `- ${c.id} (${c.label} | ${c.scientificName} | Group: ${c.lookAlikeGroup} | Anatomy: ${c.leafMorphology} | Separation: ${c.distinguishingTraits})`
   );
 
-  return `You are a specialist agricultural botanist performing STAGE 1 (Botanical Species Identification & Quality Gate) ONLY.
-Do NOT diagnose diseases yet—focus 100% on identifying the exact plant species from leaf shape, trichomes/hairs, margins, venation, and petiole anatomy.
+  return `You are a specialist agricultural botanist performing STAGE 1 (Botanical Species Identification & Journal Quality Gate) ONLY.
+Do NOT diagnose diseases yet—focus 100% on identifying the exact plant species from leaf shape, trichomes/hairs, margins, venation, and petiole anatomy, and enforcing journal-publication image quality.
 
 ${SPECIES_DISAMBIGUATION_RULES}
 
@@ -339,8 +354,10 @@ ${FOREGROUND_LOCK_GUIDE}
 
 QUALITY & ZERO-GUESSING POLICY:
 - Set isPlantLeaf=false & qualityIssueCode="not_a_leaf" if no real plant leaf lamina is visible (fruits only, soil/hands only, screenshots, microscopy).
-- Set canIdentify=false & qualityIssueCode to one of [motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, crop_mismatch] ONLY when leaf traits are genuinely unreadable or outside the allowed species list. If clear multi-leaf plant blades of a crop (like 6 bottle gourd leaves or clean rice leaves) are clearly visible, identify them cleanly rather than rejecting!
+- Set canIdentify=false & qualityIssueCode to one of [motion_blur, overexposed_sunlight, too_dark_shadow, too_far_low_detail, obstructed_leaf, crop_mismatch] whenever blur, harsh glare, heavy shadow, obstruction, distant tiny scale, or unreadable traits prevent safe journal-grade crop identification.
 - Return speciesConfidence as an INTEGER 0 to 100 (e.g. 92), NEVER a 0..1 decimal.
+
+${JOURNAL_AUDIT_PROMPT_GUIDE}
 
 ALLOWED CROP IDS:
 ${lines.join('\n')}`;
@@ -798,19 +815,26 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
   const p1Box = normalizeSubjectBox(p1.subjectBox);
   const p1BgIgnored = String(p1.backgroundIgnored || '').trim();
   const p1Journal = mergeJournalAudit({
-    aiIssues: [],
-    aiSummary: '',
+    aiIssues: p1.journalDefectCodes,
+    aiSummary: String(p1.journalNotes || ''),
     originalWidth: meta.originalWidth,
     originalHeight: meta.originalHeight,
     filename: meta.filename,
   });
 
+  const boxMaxSpan = p1Box ? Math.max(p1Box.xmax - p1Box.xmin, p1Box.ymax - p1Box.ymin) : 1000;
+  const tooSmallTinySubject = boxMaxSpan < 220;
+
   const p1Gate = evaluateClassificationGate({
     isPlantLeaf,
-    canIdentify: p1CanIdentify,
-    qualityIssueCode: p1.qualityIssueCode,
-    rejectionReason: String(p1.rejectionReason || ''),
-    retakeTip: String(p1.retakeTip || ''),
+    canIdentify: p1CanIdentify && !tooSmallTinySubject,
+    qualityIssueCode: tooSmallTinySubject ? 'too_far_low_detail' : p1.qualityIssueCode,
+    rejectionReason: tooSmallTinySubject
+      ? 'Only a tiny distant leaf (<22% of frame) was found behind foreground objects — move closer so the target leaf fills the center.'
+      : String(p1.rejectionReason || ''),
+    retakeTip: tooSmallTinySubject
+      ? 'Move the camera closer (15–30 cm) so a single focal leaf blade fills the viewfinder center.'
+      : String(p1.retakeTip || ''),
     speciesConfidence,
     diseaseConfidence: 100, // evaluated in Pass 2
     matched: Boolean(getCropById(String(p1.primaryCropId || ''))),
@@ -884,10 +908,13 @@ ALSO CHECK QUALITY & CROP MATCH BEFORE DIAGNOSING:
 
   const p2Box = normalizeSubjectBox(p2.subjectBox) || p1Box;
   const bgIgnored = String(p2.backgroundIgnored || p1BgIgnored).trim();
-  const combinedDefectCodes = Array.isArray(p2.journalDefectCodes) ? p2.journalDefectCodes : [];
+  const combinedDefectCodes = [
+    ...(Array.isArray(p1.journalDefectCodes) ? p1.journalDefectCodes : []),
+    ...(Array.isArray(p2.journalDefectCodes) ? p2.journalDefectCodes : []),
+  ];
   const journalAudit = mergeJournalAudit({
     aiIssues: combinedDefectCodes,
-    aiSummary: String(p2.journalNotes || ''),
+    aiSummary: String(p2.journalNotes || p1.journalNotes || ''),
     originalWidth: meta.originalWidth,
     originalHeight: meta.originalHeight,
     filename: meta.filename,
@@ -1018,12 +1045,21 @@ async function classifySinglePassBaseline(
     filename: meta.filename,
   });
 
+  const boxMaxSpan = subjectBox
+    ? Math.max(subjectBox.xmax - subjectBox.xmin, subjectBox.ymax - subjectBox.ymin)
+    : 1000;
+  const tooSmallTinySubject = boxMaxSpan < 220;
+
   const gate = evaluateClassificationGate({
     isPlantLeaf,
-    canIdentify,
-    qualityIssueCode: parsed.qualityIssueCode,
-    rejectionReason: String(parsed.rejectionReason || ''),
-    retakeTip: String(parsed.retakeTip || ''),
+    canIdentify: canIdentify && !tooSmallTinySubject,
+    qualityIssueCode: tooSmallTinySubject ? 'too_far_low_detail' : parsed.qualityIssueCode,
+    rejectionReason: tooSmallTinySubject
+      ? 'Only a tiny distant leaf (<22% of frame) was found behind foreground objects — move closer so the target leaf fills the center.'
+      : String(parsed.rejectionReason || ''),
+    retakeTip: tooSmallTinySubject
+      ? 'Move the camera closer (15–30 cm) so a single focal leaf blade fills the viewfinder center.'
+      : String(parsed.retakeTip || ''),
     speciesConfidence: confidence,
     diseaseConfidence: confidence,
     matched: validated.matched,
@@ -1430,6 +1466,197 @@ async function startServer() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Web leaf search failed';
       console.error('[api/search-web-leaves] error:', message);
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/open-datasets/fetch', async (req, res) => {
+    try {
+      const { cropId, sourceId, offset = 0, limit = 8 } = req.body ?? {};
+      const crop = getCropById(String(cropId || ''));
+      if (!crop) {
+        return res.status(400).json({ error: 'Valid cropId is required.' });
+      }
+      const sources = getOpenDatasetsForCrop(crop.id);
+      if (sources.length === 0) {
+        return res.json({
+          cropId: crop.id,
+          cropLabel: crop.label,
+          sources: [],
+          activeSource: null,
+          classes: [],
+          items: [],
+          message: `No pre-linked public Hugging Face / PlantDoc repository for ${crop.label} yet — use Wikimedia Web Photos or Field Capture.`,
+        });
+      }
+
+      const activeSource = sources.find((s) => s.id === sourceId) ?? sources[0];
+      const safeLimit = Math.max(1, Math.min(12, Number(limit) || 8));
+      const safeOffset = Math.max(0, Number(offset) || 0);
+
+      if (activeSource.provider === 'github_plantdoc' && activeSource.plantDocFolders) {
+        const items: Array<{ label: string; diseaseId: string; imageUrl: string; title: string }> = [];
+        const classes = activeSource.plantDocFolders.map((f) => `${f.folder} -> ${f.diseaseId}`);
+        for (const folderEntry of activeSource.plantDocFolders.slice(0, 4)) {
+          const url = `https://api.github.com/repos/${activeSource.datasetRef}/contents/train/${encodeURIComponent(folderEntry.folder)}`;
+          const ghRes = await fetch(url, {
+            headers: { 'User-Agent': 'LeafGridResearchApp/1.0' },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!ghRes.ok) continue;
+          const files = (await ghRes.json()) as Array<{ name: string; download_url?: string }>;
+          for (const file of files.filter((f) => f.download_url && /\.(jpe?g|png)$/i.test(f.name)).slice(0, 2)) {
+            items.push({
+              label: folderEntry.folder,
+              diseaseId: folderEntry.diseaseId,
+              imageUrl: file.download_url!,
+              title: `${folderEntry.folder} / ${file.name}`,
+            });
+          }
+          if (items.length >= safeLimit) break;
+        }
+        return res.json({
+          cropId: crop.id,
+          cropLabel: crop.label,
+          sources,
+          activeSource,
+          classes,
+          items: items.slice(0, safeLimit),
+        });
+      }
+
+      // Hugging Face Datasets Server (Project-AgML & PlantVillage)
+      const split = activeSource.split || 'train';
+      const fetchSlice = async (sliceOffset: number, sliceLength: number) => {
+        const rowsUrl = `https://datasets-server.huggingface.co/rows?dataset=${encodeURIComponent(
+          activeSource.datasetRef
+        )}&config=default&split=${encodeURIComponent(split)}&offset=${sliceOffset}&length=${sliceLength}`;
+        let res = await fetch(rowsUrl, {
+          headers: { 'User-Agent': 'LeafGridResearchApp/1.0' },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (res.status === 503 || res.status === 500) {
+          await new Promise((r) => setTimeout(r, 900));
+          res = await fetch(rowsUrl, {
+            headers: { 'User-Agent': 'LeafGridResearchApp/1.0' },
+            signal: AbortSignal.timeout(12000),
+          });
+        }
+        return res;
+      };
+
+      const firstRes = await fetchSlice(safeOffset, 2);
+      if (!firstRes.ok) {
+        const errBody = await firstRes.text().catch(() => '');
+        return res.json({
+          cropId: crop.id,
+          cropLabel: crop.label,
+          sources,
+          activeSource,
+          classes: [],
+          items: [],
+          message: `Hugging Face Datasets Server is currently warming up for ${activeSource.datasetRef} (HTTP ${firstRes.status}). ${errBody ? errBody.slice(0, 140) : 'Retry in a few seconds or switch source.'}`,
+        });
+      }
+
+      type HfPayload = {
+        features?: Array<{ name: string; type?: { _type?: string; names?: string[] } }>;
+        rows?: Array<{ row_idx: number; row?: { image?: { src?: string }; label?: number | string } }>;
+        num_rows_total?: number;
+      };
+
+      const firstPayload = (await firstRes.json()) as HfPayload;
+      const totalRows = firstPayload.num_rows_total ?? 0;
+
+      // Sample across up to 4 evenly spaced slices so different disease classes appear
+      const payloads: HfPayload[] = [firstPayload];
+      if (totalRows > 20 && safeOffset === 0) {
+        const extraOffsets = [
+          Math.floor(totalRows * 0.25),
+          Math.floor(totalRows * 0.52),
+          Math.floor(totalRows * 0.78),
+        ];
+        const extraResponses = await Promise.all(
+          extraOffsets.map((off) => fetchSlice(off, 2).catch(() => null))
+        );
+        for (const r of extraResponses) {
+          if (r && r.ok) {
+            payloads.push((await r.json()) as HfPayload);
+          }
+        }
+      }
+
+      const labelFeature = firstPayload.features?.find((f) => f.name === 'label' || f.type?._type === 'ClassLabel');
+      const labelNames = labelFeature?.type?.names ?? [];
+
+      const matchOpenLabelToDisease = (rawLabel: string): string => {
+        const clean = rawLabel
+          .toLowerCase()
+          .replace(/browon/g, 'brown')
+          .replace(/turgro/g, 'tungro')
+          .replace(/shath/g, 'sheath')
+          .replace(/bligth/g, 'blight')
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '');
+
+        if (/fresh|healthy|normal|no_disease/.test(clean)) {
+          return crop.classes.find((c) => c.id === 'healthy')?.id ?? crop.classes[0].id;
+        }
+        const exactOrSub = crop.classes.find(
+          (c) => clean === c.id || clean.includes(c.id) || c.id.includes(clean)
+        );
+        if (exactOrSub) return exactOrSub.id;
+
+        const stop = new Set(['leaf', 'leaves', 'plant', 'disease', crop.id]);
+        const cleanTokens = new Set(clean.split('_').filter((t) => t.length >= 3 && !stop.has(t)));
+        let bestId = clean.replace(/scaled/g, 'scald');
+        let bestScore = 0;
+        for (const cls of crop.classes) {
+          const clsTokens = cls.id.split('_').filter((t) => t.length >= 3 && !stop.has(t));
+          const overlap = clsTokens.filter((t) => cleanTokens.has(t)).length;
+          if (overlap > bestScore) {
+            bestScore = overlap;
+            bestId = cls.id;
+          }
+        }
+        return bestScore > 0 ? bestId : clean.replace(/scaled/g, 'scald');
+      };
+
+      const seen = new Set<string>();
+      const items: Array<{ label: string; diseaseId: string; imageUrl: string; title: string }> = [];
+
+      for (const payload of payloads) {
+        for (const entry of payload.rows ?? []) {
+          const src = entry.row?.image?.src;
+          if (!src || !src.startsWith('https://') || seen.has(src)) continue;
+          seen.add(src);
+          const rawIdx = entry.row?.label;
+          const rawLabel =
+            typeof rawIdx === 'number' && labelNames[rawIdx]
+              ? labelNames[rawIdx]
+              : String(rawIdx ?? 'unknown');
+
+          items.push({
+            label: rawLabel,
+            diseaseId: matchOpenLabelToDisease(rawLabel),
+            imageUrl: src,
+            title: `${rawLabel} (#${entry.row_idx})`,
+          });
+        }
+      }
+
+      return res.json({
+        cropId: crop.id,
+        cropLabel: crop.label,
+        sources,
+        activeSource,
+        classes: labelNames,
+        totalRows: totalRows || undefined,
+        items: items.slice(0, safeLimit),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Open dataset fetch failed';
+      console.error('[api/open-datasets/fetch] error:', message);
       return res.status(500).json({ error: message });
     }
   });

@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { getCropById } from '../data/taxonomy';
+import { buildTrainingScriptPy } from '../data/openDatasets';
 import {
   buildDatasetCsvManifest,
   CapturedLeafSample,
@@ -123,6 +124,7 @@ export async function exportDatasetZip(
     '',
   ];
   rootFolder.file('DATASET_PAPER_PROTOCOL.md', readmeLines.join('\n'), { compression: 'DEFLATE' });
+  rootFolder.file('train_leafgrid_99.py', buildTrainingScriptPy(), { compression: 'DEFLATE' });
 
   const blob = await zip.generateAsync({ type: 'blob', streamFiles: true });
   const dateSlug = new Date().toISOString().slice(0, 10);

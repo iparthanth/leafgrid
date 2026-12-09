@@ -283,7 +283,7 @@ export function evaluateClassificationGate(input: {
     };
   }
 
-  if (input.speciesConfidence < 68) {
+  if (input.speciesConfidence < 72) {
     return {
       accepted: false,
       issueCode: rawCode !== 'none' ? rawCode : 'low_confidence',

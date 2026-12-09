@@ -1,8 +1,19 @@
 import React from 'react';
-import { Check, ExternalLink, Server, Smartphone } from 'lucide-react';
+import { Check, Cpu, Download, ExternalLink, Server, Smartphone } from 'lucide-react';
+import { buildTrainingScriptPy } from '../data/openDatasets';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export const DeployGuide: React.FC = () => {
+  const handleDownloadTrainingScript = () => {
+    const blob = new Blob([buildTrainingScriptPy()], { type: 'text/x-python' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'train_leafgrid_99.py';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <section className="mx-auto max-w-[1100px] px-4 sm:px-6 py-6 space-y-6">
       <div className="border border-slate-200 bg-white rounded-xl p-6 space-y-2">
@@ -61,6 +72,29 @@ export const DeployGuide: React.FC = () => {
             </li>
           </ol>
         </div>
+      </div>
+
+      {/* 95-99% Hybrid Open-Dataset + Field Training Card */}
+      <div className="border border-emerald-200 bg-emerald-50/40 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-emerald-800" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-slate-900">
+              Open-Source Dataset + Hybrid ConvNeXt Training Script (95–99% Pipeline)
+            </h2>
+          </div>
+          <p className="text-xs text-slate-700 leading-relaxed max-w-2xl">
+            Every exported dataset ZIP (and the button here) includes <code className="font-mono bg-white px-1 py-0.5 rounded border border-emerald-200">train_leafgrid_99.py</code>, which automatically downloads 19 verified <code className="font-mono">Project-AgML</code> Bangladesh &amp; South Asia Hugging Face leaf datasets, merges them with your field photos, and fine-tunes <code className="font-mono">ConvNeXt-Small (384px)</code> in Google Colab / Kaggle.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleDownloadTrainingScript}
+          className="inline-flex items-center gap-2 rounded-lg bg-emerald-800 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-900 shrink-0 min-h-[40px]"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Download train_leafgrid_99.py</span>
+        </button>
       </div>
 
       <div className="border border-slate-200 bg-white rounded-xl p-5 space-y-3">
